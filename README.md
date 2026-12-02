@@ -1,18 +1,8 @@
-# Disclaimer
-
-| !IMPORTANT! | This is a development branch, that is not relelased by CompuLab officially yet|
-|---|---|
+# IOT-GATE-IMX8PV2 BSP
 
 ## Supported Compulab Products
 
-* [`UCM-iMX8M-Plus - NXP i.MX8M Plus System-on-Module`](https://www.compulab.com/products/computer-on-modules/ucm-imx8m-plus-nxp-i-mx-8m-plus-som-system-on-module-computer/)
-* [`MCM-iMX8Pv2 on SBC-MCM8PV2`](Documentation/mcm-imx8pv2.md)
-* [`MCM-iMX8M-Plus - SMD solder-down System-on-Module`](https://www.compulab.com/products/computer-on-modules/mcm-imx8m-plus-nxp-i-mx-8m-plus-som-system-on-module/)
-* [`CL-SOM-iMX8Plus - NXP i.MX8M-Plus System-on-Module`](https://www.compulab.com/products/computer-on-modules/cl-som-imx8plus-nxp-i-mx-8m-plus-system-on-module-computer/)
-* [`IOT-GATE-IMX8PLUS - Industrial IoT Gateway`](https://www.compulab.com/products/iot-gateways/iot-gate-imx8plus-industrial-arm-iot-gateway/)
 * [`IOT-GATE-IMX8PV2 - Industrial IoT Gateway`](Documentation/iot-gate-imx8pv2.md)
-* [`IOT-DIN-IMX8PLUS IoT Edge Gateway`](https://www.compulab.com/products/iot-gateways/iot-din-imx8plus-industrial-iot-gateway/)
-* [`CL-SOM-iMX8Plus - NXP i.MX8M-Plus System-on-Module`](https://www.compulab.com/products/computer-on-modules/cl-som-imx8plus-nxp-i-mx-8m-plus-system-on-module-computer/)
 
 # Configuring the build
 
@@ -26,15 +16,7 @@ mkdir compulab-nxp-bsp && cd compulab-nxp-bsp
 
 | Machine | Command Line |
 |---|---|
-|ucm-imx8m-plus|```export MACHINE=ucm-imx8m-plus```|
-|ucm-imx8m-plus-sbev|```export MACHINE=ucm-imx8m-plus-sbev```|
-|~~mcm-imx8m-plus~~|~~```export MACHINE=mcm-imx8m-plus```~~|
-|mcm-imx8pv2|```export MACHINE=mcm-imx8pv2```|
-|som-imx8m-plus|```export MACHINE=som-imx8m-plus```|
-|iot-gate-imx8plus|```export MACHINE=iot-gate-imx8plus```|
 |iot-gate-imx8pv2|```export MACHINE=iot-gate-imx8pv2```|
-|sbc-iot-imx8plus|```export MACHINE=iot-gate-imx8plus```|
-|iotdin-imx8p|```export MACHINE=iotdin-imx8p```|
 
 ## Initialize repo manifests
 
@@ -45,7 +27,7 @@ repo init -u https://github.com/nxp-imx/imx-manifest.git -b imx-linux-wrynose -m
 
 * CompuLab
 ```
-wget --directory-prefix .repo/local_manifests https://raw.githubusercontent.com/compulab-yokneam/meta-bsp-imx8mp/wrynose-6.18.20-2.0.0/scripts/meta-bsp-imx8mp.xml
+wget --directory-prefix .repo/local_manifests https://raw.githubusercontent.com/compulab-yokneam/meta-bsp-imx8mp/iot-gate-imx8pv2-rc1/scripts/meta-bsp-imx8mp.xml
 ```
 
 * Sync Them all
@@ -60,7 +42,7 @@ source compulab-setup-env build-${MACHINE}
 ```
 
 * For machines using DRAM subsets (all except `mcm-imx8pv2`), enable the required dram setting's subset:<br>
-Use [Get the product DRAM configuration ](https://github.com/compulab-yokneam/meta-bsp-imx8mp/blob/wrynose-6.18.20-2.0.0/Documentation/dram.md) for more details
+Use [Get the product DRAM configuration ](https://github.com/compulab-yokneam/meta-bsp-imx8mp/blob/iot-gate-imx8pv2-rc1/Documentation/dram.md) for more details
 
 ```
 sed -i '$ a DRAM_CONF = "d2d4"' ${BUILDDIR}/conf/local.conf
@@ -94,6 +76,13 @@ source setup-environment build-${MACHINE}
 |--- |---|---|
 |fsl network image|```bitbake -k fsl-image-network-full-cmdline```|```${BUILDDIR}/tmp/deploy/images/${MACHINE}/fsl-image-network-full-cmdline-${MACHINE}.wic.zst```|
 |oe core image|```bitbake -k core-image-full-cmdline```|```${BUILDDIR}/tmp/deploy/images/${MACHINE}/core-image-full-cmdline-${MACHINE}.wic.zst```|
+
+Before building `fsl-image-network-full-cmdline`, add the following to
+`conf/local.conf`:
+
+```bitbake
+IMAGE_FEATURES:remove = "debug-tweaks"
+```
 
 ## Deployment
 ### Bootable sd card method
