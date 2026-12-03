@@ -1,0 +1,149 @@
+From 5803cbdfa728b58b790a33a5808dbf10c894ecdf Mon Sep 17 00:00:00 2001
+From: Valentin Raevsky <valentin@compulab.co.il>
+Date: Thu, 3 Dec 2026 12:17:12 +0000
+Subject: [PATCH] compulab: iot-gate-imx8plus: fix Linux FEC timing by PHY ID
+
+Allow one Linux device tree to support boards fitted with either an
+RTL8211E or RTL8211F PHY. Probe FEC during board DT setup and identify
+its attached PHY independently of the active Ethernet interface or MDIO
+bus name.
+
+Set rgmii-id and the original RX/TX clock pad values for RTL8211E.
+Select rgmii-rxid and clear both clock pad controls for RTL8211F.
+Resolve the pin groups through pinctrl-0 and locate the clock pads by
+their mux offsets, without relying on node names or fixed array indices.
+
+Apply the fixup to the loaded Linux DTB before boot, leaving the kernel
+unchanged. Skip other boards and unknown PHY IDs, and preserve the DT
+on validation failures or an unsuccessful phy-mode property resize.
+
+Validated the U-Boot 2023.04 build and host tests covering both PHYs,
+FEC/EQOS identification, unknown IDs and failure rollback. Hardware
+validation remains pending.
+
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+---
+ .../iot-gate-imx8plus/iot-gate-imx8plus.c     | 103 ++++++++++++++++++
+ 1 file changed, 103 insertions(+)
+
+diff --git a/board/compulab/iot-gate-imx8plus/iot-gate-imx8plus.c b/board/compulab/iot-gate-imx8plus/iot-gate-imx8plus.c
+index 56dfe19ae71..79341676f18 100644
+--- a/board/compulab/iot-gate-imx8plus/iot-gate-imx8plus.c
++++ b/board/compulab/iot-gate-imx8plus/iot-gate-imx8plus.c
+@@ -5,6 +5,10 @@
+  */
+ 
+ #include <common.h>
++#include <dm.h>
++#include <dm/uclass.h>
++#include <fdt_support.h>
++#include <net.h>
+ #include <malloc.h>
+ #include <errno.h>
+ #include <asm/io.h>
+@@ -218,3 +222,102 @@ void board_vendor_late_init(void)
+ 	/* Check whether the baseboard revision is 2.x and initialize it if necessary */
+ 	sb_iotgimx8plus_rev2x_init();
+ }
++
++#if defined(CONFIG_OF_BOARD_SETUP) && defined(CONFIG_FEC_MXC) && defined(CONFIG_PHYLIB)
++/* Linux i.MX8MP fsl,pins entries contain six cells per pad. */
++static int iotg_imx8plus_fixup_fec(void *blob, u32 phy_id)
++{
++	const fdt32_t *states;
++	fdt32_t *pins, *rx = NULL, *tx = NULL, old_rx, old_tx;
++	const char *mode;
++	u32 rx_pad, tx_pad;
++	int fec, group, len, pin_len, i, j, ret;
++
++	if (phy_id == 0x001cc916) {
++		mode = "rgmii-rxid";
++		rx_pad = 0;
++		tx_pad = 0;
++	} else if (phy_id == 0x001cc915) {
++		mode = "rgmii-id";
++		rx_pad = 0x90;
++		tx_pad = 0x16;
++	} else {
++		return 0;
++	}
++
++	fec = fdt_node_offset_by_compatible(blob, -1, "fsl,imx6sx-fec");
++	if (fec < 0)
++		return fec;
++	states = fdt_getprop(blob, fec, "pinctrl-0", &len);
++	if (!states || len <= 0 || len % sizeof(*states))
++		return -FDT_ERR_BADVALUE;
++
++	for (i = 0; i < len / sizeof(*states); i++) {
++		group = fdt_node_offset_by_phandle(blob, fdt32_to_cpu(states[i]));
++		if (group < 0)
++			return group;
++		pins = fdt_getprop_w(blob, group, "fsl,pins", &pin_len);
++		if (!pins || pin_len <= 0 || pin_len % (6 * sizeof(*pins)))
++			return -FDT_ERR_BADVALUE;
++		for (j = 0; j < pin_len / sizeof(*pins); j += 6) {
++			/* SAI1_TXC/TXD5 mux mode 4: ENET1 RGMII RXC/TXC. */
++			if (fdt32_to_cpu(pins[j + 3]) != 4)
++				continue;
++			if (fdt32_to_cpu(pins[j]) == 0x174)
++				rx = &pins[j + 5];
++			if (fdt32_to_cpu(pins[j]) == 0x18c)
++				tx = &pins[j + 5];
++		}
++	}
++	if (!rx || !tx)
++		return -FDT_ERR_NOTFOUND;
++
++	old_rx = *rx;
++	old_tx = *tx;
++	*rx = cpu_to_fdt32(rx_pad);
++	*tx = cpu_to_fdt32(tx_pad);
++	ret = fdt_setprop_string(blob, fec, "phy-mode", mode);
++	if (ret) {
++		/* A failed property resize leaves the pin properties in place. */
++		*rx = old_rx;
++		*tx = old_tx;
++		return ret;
++	}
++
++	printf("FEC PHY %#010x: Linux DT configured for %s\n", phy_id, mode);
++	return 0;
++}
++
++int fdt_board_vendor_setup(void *blob)
++{
++	struct phy_device *phydev = NULL;
++	struct udevice *fec;
++	struct mii_dev *bus;
++	int addr, ret;
++
++	if (fdt_node_check_compatible(blob, 0, "compulab,iot-gate-imx8plus"))
++		return 0;
++
++	/* Probe FEC even when booting from local media; no link is required. */
++	ret = uclass_get_device_by_driver(UCLASS_ETH, DM_DRIVER_GET(fecmxc_gem), &fec);
++	if (ret)
++		goto failed;
++
++	/* Use FEC's attached PHY, independently of ethact or MDIO bus names. */
++	list_for_each_entry(bus, mdio_get_list_head(), link) {
++		for (addr = 0; addr < PHY_MAX_ADDR; addr++) {
++			phydev = bus->phymap[addr];
++			if (phydev && phydev->dev == fec) {
++				ret = iotg_imx8plus_fixup_fec(blob, phydev->phy_id);
++				if (ret)
++					goto failed;
++				return 0;
++			}
++		}
++	}
++	ret = -ENODEV;
++failed:
++	printf("Warning: FEC Linux DT timing fixup failed (%d)\n", ret);
++	return ret;
++}
++#endif
+-- 
+2.43.0
+

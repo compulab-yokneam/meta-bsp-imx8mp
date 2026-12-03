@@ -12,3 +12,7 @@ do_configure:append() {
 SRC_URI:append:iotdin-imx8p-d1d8 = " \
     file://iotdin-imx8p-lowmem.cfg \
 "
+
+SRC_URI:append = " \
+    file://0001-compulab-iot-gate-imx8plus-fix-Linux-FEC-timing-by-P.patch \
+"
