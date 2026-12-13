@@ -7,6 +7,14 @@ COMPULAB_MCM_IMX8PV2_DEVICETREES = " \
     compulab/sbc-mcm8pv2-lvds.dtb \
     compulab/sbc-mcm8pv2-mipi.dtb \
     compulab/sbc-mcm8pv2-allheads.dtb \
+    compulab/mcm-imx8pv2_mipi-csi1-ar1335-af.dtb \
+    compulab/mcm-imx8pv2_mipi-csi2-ar1335-af.dtb \
+    compulab/mcm-imx8pv2_mipi-csi1-ar1335-mcu.dtb \
+    compulab/mcm-imx8pv2_mipi-csi1-imx219.dtb \
+    compulab/mcm-imx8pv2_mipi-csi2-imx219.dtb \
+    compulab/mcm-imx8pv2_mipi-csi1-ov5647.dtb \
+    compulab/mcm-imx8pv2_mipi-csi1-ar0521.dtb \
+    compulab/mcm-imx8pv2_mipi-csi1-ar0234.dtb \
     compulab/sbc-mcm8pv2.dtbo \
     compulab/sbc-mcm8pv2-usbdev.dtbo \
     compulab/sbc-mcm8pv2-pcie.dtbo \
@@ -23,4 +31,12 @@ COMPULAB_MCM_IMX8PV2_DEVICETREES = " \
     compulab/sbc-mcm8pv2-p16_spi.dtbo \
     compulab/sbc-mcm8pv2-p16_i2c.dtbo \
     compulab/sbc-mcm8pv2-p18_gpio.dtbo \
+    compulab/mcm-imx8pv2_mipi-csi1-ar1335-af.dtbo \
+    compulab/mcm-imx8pv2_mipi-csi2-ar1335-af.dtbo \
+    compulab/mcm-imx8pv2_mipi-csi1-ar1335-mcu.dtbo \
+    compulab/mcm-imx8pv2_mipi-csi1-imx219.dtbo \
+    compulab/mcm-imx8pv2_mipi-csi2-imx219.dtbo \
+    compulab/mcm-imx8pv2_mipi-csi1-ov5647.dtbo \
+    compulab/mcm-imx8pv2_mipi-csi1-ar0521.dtbo \
+    compulab/mcm-imx8pv2_mipi-csi1-ar0234.dtbo \
 "
