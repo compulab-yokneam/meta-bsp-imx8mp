@@ -31,6 +31,8 @@ do_install() {
 
     install -d -m 755 ${D}${bindir}
     install -m 0755 ${UNPACKDIR}/cl-firmware.sh ${D}/${bindir}/cl-firmware.sh
+    sed -i 's/@COMPULAB_UBOOT_VERSION@/${PREFERRED_VERSION_u-boot-compulab}/g' \
+        ${D}${bindir}/cl-firmware.sh
 
     install -d ${D}/${systemd_unitdir}/system
     install -m 644 ${UNPACKDIR}/${BPN}.service ${D}/${systemd_unitdir}/system/

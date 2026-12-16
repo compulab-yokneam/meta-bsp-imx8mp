@@ -15,14 +15,14 @@ DEPENDS += " flex-native bison-native bc-native dtc-native gnutls-native python3
 
 SPL_BINARY = ""
 UUU_BOOTLOADER = "1"
-UBOOT_VERSION_EXTENSION = "-${CL_RELEASE}-${DRAM_CONF}"
+UBOOT_VERSION_EXTENSION = "-${CL_RELEASE}${@'-' + d.getVar('DRAM_CONF') if d.getVar('PV') == '2023.04' else ''}"
 LOCALVERSION = "${UBOOT_VERSION_EXTENSION}"
 
 inherit fsl-u-boot-localversion imx-boot-container uuu_bootloader_tag
 
 COMPULAB_DRAM_MULTICONFIGS = "d1d8 d2d4"
 COMPULAB_DRAM_MULTICONFIG_DEFAULT ??= "d2d4"
-COMPULAB_DRAM_MULTICONFIG_ENABLED = "${@'1' if not d.getVar('BB_CURRENT_MC') and bb.utils.contains('BBMULTICONFIG', 'd1d8 d2d4', True, False, d) else '0'}"
+COMPULAB_DRAM_MULTICONFIG_ENABLED = "${@'1' if d.getVar('PV') == '2023.04' and not d.getVar('BB_CURRENT_MC') and bb.utils.contains('BBMULTICONFIG', 'd1d8 d2d4', True, False, d) else '0'}"
 COMPULAB_DRAM_MULTICONFIG_DEPENDS = "${@' '.join('mc::%s:u-boot-compulab:do_deploy' % mc for mc in (d.getVar('COMPULAB_DRAM_MULTICONFIGS') or '').split() if mc != d.getVar('DRAM_CONF')) if d.getVar('COMPULAB_DRAM_MULTICONFIG_ENABLED') == '1' else ''}"
 
 UBOOT_COMPULAB_FIRMWARE_DEPLOY = "${DEPLOYDIR}/u-boot-compulab-firmware"
@@ -40,11 +40,13 @@ python __anonymous() {
 }
 
 do_deploy:append () {
-    for file in flash.bin.tagged flash.bin;do
-    if [ -f "${DEPLOYDIR}/${file}" ]; then
-        ln -sf ${file} ${DEPLOYDIR}/${file}.${DRAM_CONF}
+    if [ "${PV}" = "2023.04" ]; then
+        for file in flash.bin.tagged flash.bin; do
+            if [ -f "${DEPLOYDIR}/${file}" ]; then
+                ln -sf ${file} ${DEPLOYDIR}/${file}.${DRAM_CONF}
+            fi
+        done
     fi
-    done
     if [ -f "${DEPLOYDIR}/flash.bin" ]; then
         ln -sf flash.bin ${DEPLOYDIR}/imx-boot
     fi
@@ -71,7 +73,10 @@ do_install() {
     stat -L -cUUUBURNXXOEUZX7+A-XY5601QQWWZ%sEND \
         ${D}/boot/flash.bin.tagged >> ${D}/boot/flash.bin.tagged
 
-    if [ "${COMPULAB_DRAM_MULTICONFIG_ENABLED}" = "1" ]; then
+    if [ "${PV}" = "2026.04" ]; then
+        ln -sf flash.bin ${D}/boot/flash.bin-${MACHINE}
+        ln -sf flash.bin.tagged ${D}/boot/flash.bin-${MACHINE}.tagged
+    elif [ "${COMPULAB_DRAM_MULTICONFIG_ENABLED}" = "1" ]; then
         for dram_conf in ${COMPULAB_DRAM_MULTICONFIGS}; do
             if [ "${DRAM_CONF}" = "${dram_conf}" ]; then
                 source_file="${KCONFIG_CONFIG_ROOTDIR}/flash.bin"

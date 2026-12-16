@@ -1,5 +1,5 @@
 SUMMARY = "CompuLab i.MX8MP family bootloader bundle"
-DESCRIPTION = "Build U-Boot boot containers for every supported CompuLab i.MX8MP machine and DRAM configuration"
+DESCRIPTION = "Build CompuLab i.MX8MP family boot containers for the selected U-Boot version"
 
 require recipes-bsp/u-boot/u-boot.inc
 
@@ -10,10 +10,8 @@ PROVIDES:remove = "virtual/bootloader"
 LICENSE = "GPL-2.0-or-later"
 LIC_FILES_CHKSUM = "file://Licenses/gpl-2.0.txt;md5=b234ee4d69f5fce4486a80fdaf4a4263"
 
-UBOOT_VERSION = "2023.04"
-SRCBRANCH = "u-boot-compulab_v2023.04-d1d8_d2d4"
-SRC_URI = "git://github.com/compulab-yokneam/u-boot-compulab;protocol=https;branch=${SRCBRANCH}"
-SRCREV = "${AUTOREV}"
+UBOOT_VERSION = "${PREFERRED_VERSION_u-boot-compulab}"
+require recipes-bsp/u-boot/u-boot-compulab_${UBOOT_VERSION}.inc
 # A '+' in PV enables Yocto's automatic SCM suffix in PKGV. SRCPV is
 # deprecated and empty in this release; package.bbclass adds the resolved
 # revision and replaces AUTOINC with the PR-service counter (0 without one).
@@ -33,8 +31,9 @@ UBOOT_MACHINE = "compulab-family"
 
 COMPULAB_BOOTLOADER_FAMILY_MEMBERS = "${COMPULAB_IMX8MP_IOT_MACHINES} ${COMPULAB_IMX8MP_EVK_MACHINES}"
 COMPULAB_BOOTLOADER_MACHINES ?= "${COMPULAB_BOOTLOADER_FAMILY_MEMBERS}"
-COMPULAB_BOOTLOADER_DRAM_CONFIGS ?= "d1d8 d2d4"
-COMPULAB_BOOTLOADER_DEFAULT_DRAM ?= "d2d4"
+# The internal all variant is a single build, not a U-Boot DRAM fragment.
+COMPULAB_BOOTLOADER_DRAM_CONFIGS ?= "${@'all' if d.getVar('UBOOT_VERSION') == '2026.04' else 'd1d8 d2d4'}"
+COMPULAB_BOOTLOADER_DEFAULT_DRAM ?= "${@'all' if d.getVar('UBOOT_VERSION') == '2026.04' else 'd2d4'}"
 COMPULAB_BOOTLOADER_INSTALL_DIR = "/boot/${PN}"
 
 inherit fsl-u-boot-localversion
@@ -57,9 +56,9 @@ python __anonymous() {
         bb.fatal("Unsupported CompuLab bootloader machines: %s" %
                  " ".join(unknown_machines))
 
-    supported_dram = {"d1d8", "d2d4"}
+    supported_dram = {"all"} if d.getVar("UBOOT_VERSION") == "2026.04" else {"d1d8", "d2d4"}
     if not requested_dram or set(requested_dram) - supported_dram:
-        bb.fatal("COMPULAB_BOOTLOADER_DRAM_CONFIGS must contain only d1d8 and/or d2d4")
+        bb.fatal("COMPULAB_BOOTLOADER_DRAM_CONFIGS must contain only %s" % " ".join(sorted(supported_dram)))
 
     if default_dram not in requested_dram:
         bb.fatal("COMPULAB_BOOTLOADER_DEFAULT_DRAM must be present in COMPULAB_BOOTLOADER_DRAM_CONFIGS")
@@ -118,12 +117,20 @@ compulab_compile_config() {
     dram_config="$2"
     build_dir="${B}/${machine}-${dram_config}"
 
-    oe_runmake -C "${S}" O="${build_dir}" \
-        "${machine}_defconfig" "${dram_config}.config"
+    if [ "${UBOOT_VERSION}" = "2026.04" ]; then
+        oe_runmake -C "${S}" O="${build_dir}" \
+            compulab-imx8mp_defconfig "${machine}.config" \
+            d0.config d1.config d2.config d4.config d8.config lpddr_mrr_probe.config
+        version_suffix=""
+    else
+        oe_runmake -C "${S}" O="${build_dir}" \
+            "${machine}_defconfig" "${dram_config}.config"
+        version_suffix="-${dram_config}"
+    fi
 
     sed -i '/^CONFIG_LOCALVERSION=/d' "${build_dir}/.config"
     printf '%s\n' \
-        "CONFIG_LOCALVERSION=\"-${CL_RELEASE}-${dram_config}\"" \
+        "CONFIG_LOCALVERSION=\"-${CL_RELEASE}${version_suffix}\"" \
         >> "${build_dir}/.config"
     oe_runmake -C "${S}" O="${build_dir}" olddefconfig
 
@@ -159,13 +166,19 @@ compulab_deploy_machine() {
 
     for dram_config in ${COMPULAB_BOOTLOADER_DRAM_CONFIGS}; do
         build_dir="${B}/${machine}-${dram_config}"
+        suffix="_${dram_config}"
+        compressed_suffix=".${dram_config}"
+        if [ "${UBOOT_VERSION}" = "2026.04" ]; then
+            suffix=""
+            compressed_suffix=""
+        fi
 
         xz -9c "${build_dir}/flash.bin" \
-            > "${compressed_dir}/flash.bin.${dram_config}.xz"
+            > "${compressed_dir}/flash.bin${compressed_suffix}.xz"
         install -m 0644 "${build_dir}/flash.bin" \
-            "${manufacturing_dir}/imx-boot_${machine}_${dram_config}"
+            "${manufacturing_dir}/imx-boot_${machine}${suffix}"
         install -m 0644 "${build_dir}/flash.bin-with-env" \
-            "${manufacturing_dir}/imx-boot_with-env_${machine}_${dram_config}"
+            "${manufacturing_dir}/imx-boot_with-env_${machine}${suffix}"
     done
 
     install -m 0644 \
@@ -205,10 +218,14 @@ compulab_install_machine() {
 
     for dram_config in ${COMPULAB_BOOTLOADER_DRAM_CONFIGS}; do
         build_dir="${B}/${machine}-${dram_config}"
+        suffix="_${dram_config}"
+        if [ "${UBOOT_VERSION}" = "2026.04" ]; then
+            suffix=""
+        fi
         install -m 0644 "${build_dir}/flash.bin" \
-            "${install_dir}/imx-boot_${machine}_${dram_config}"
+            "${install_dir}/imx-boot_${machine}${suffix}"
         install -m 0644 "${build_dir}/flash.bin-with-env" \
-            "${install_dir}/imx-boot_with-env_${machine}_${dram_config}"
+            "${install_dir}/imx-boot_with-env_${machine}${suffix}"
     done
 
     install -m 0644 \

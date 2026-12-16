@@ -72,6 +72,7 @@ IMXBOOT_TARGETS_BASENAME = "flash_evk"
 
 PREFERRED_RROVIDER_u-boot-fw-utils = "libubootenv-bin"
 
+# Both recipes are available; set this in local.conf to select 2026.04.
 # Family default; a child machine, distro, or local.conf may override it.
 PREFERRED_VERSION_u-boot-compulab ??= "2023.04"
 
