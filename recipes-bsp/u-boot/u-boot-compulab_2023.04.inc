@@ -8,3 +8,6 @@ SRC_URI = "git://github.com/compulab-yokneam/u-boot-compulab;protocol=https;bran
 SRCREV = "${AUTOREV}"
 
 DEPENDS += " python3-setuptools-native "
+
+# This legacy target already supports all DRAM capacities in one image.
+COMPULAB_UBOOT_CONFIG_FRAGMENTS:mcm-imx8pv2 = "d0.config d1.config d2.config d4.config d8.config lpddr_mrr_probe.config"

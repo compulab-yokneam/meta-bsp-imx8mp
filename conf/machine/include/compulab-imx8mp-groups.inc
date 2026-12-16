@@ -21,6 +21,7 @@ require machine-payload/ucm-imx8m-plus-sbev.inc
 # Grouped-image device trees below also include the all-capacity MCM-iMX8Pv2.
 COMPULAB_IMX8MP_EVK_MACHINES = " \
 	mcm-imx8m-plus \
+	${@'mcm-imx8pv2' if d.getVar('PREFERRED_VERSION_u-boot-compulab') == '2026.04' else ''} \
 	som-imx8m-plus \
 	ucm-imx8m-plus \
 	ucm-imx8m-plus-sbev \

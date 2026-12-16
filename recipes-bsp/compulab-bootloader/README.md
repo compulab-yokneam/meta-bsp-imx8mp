@@ -38,3 +38,11 @@ uses a separate U-Boot build directory, and the installed payload includes
 
 Enabling `cl-firmware` authorizes an automatic write to eMMC boot0 during
 system startup. Keep a tested recovery path available while evaluating it.
+
+## U-Boot versions
+
+The bundle follows `PREFERRED_VERSION_u-boot-compulab` (2023.04 by default).
+With 2026.04, it builds one all-capacity image per machine, including
+MCM-iMX8Pv2, and omits DRAM suffixes from payload filenames. The updater
+selects filenames for the same preferred version. See
+[version selection](../../Documentation/u-boot-versions.md).

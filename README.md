@@ -59,7 +59,22 @@ repo sync
 source compulab-setup-env build-${MACHINE}
 ```
 
-* For machines using DRAM subsets (all except `mcm-imx8pv2`), enable the required dram setting's subset:<br>
+## Select the U-Boot version
+
+Both U-Boot 2023.04 (the default) and 2026.04 are supported on this branch.
+To select 2026.04, add to `conf/local.conf`:
+
+```bitbake
+PREFERRED_VERSION_u-boot-compulab = "2026.04"
+```
+
+Use `"2023.04"` to select the legacy version. The selection also applies to
+optional bootloader bundles and firmware updater filenames.
+U-Boot 2026.04 detects all supported DRAM capacities; `DRAM_CONF` is unused
+for that version. See [U-Boot version selection](Documentation/u-boot-versions.md)
+for configuration, deployment and multiconfig details.
+
+* With U-Boot **2023.04**, for machines using DRAM subsets (all except `mcm-imx8pv2`), enable the required dram setting's subset:<br>
 Use [Get the product DRAM configuration ](https://github.com/compulab-yokneam/meta-bsp-imx8mp/blob/wrynose-6.18.20-2.0.0/Documentation/dram.md) for more details
 
 ```
