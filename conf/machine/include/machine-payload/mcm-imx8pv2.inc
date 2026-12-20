@@ -17,6 +17,8 @@ COMPULAB_MCM_IMX8PV2_DEVICETREES = " \
     compulab/mcm-imx8pv2_mipi-csi1-ov5647.dtb \
     compulab/mcm-imx8pv2_mipi-csi1-ar0521.dtb \
     compulab/mcm-imx8pv2_mipi-csi1-ar0234.dtb \
+    compulab/mcm-imx8pv2_mipi-csi1-ar0830.dtb \
+    compulab/mcm-imx8pv2_mipi-csi2-ar0830.dtb \
     compulab/sbc-mcm8pv2.dtbo \
     compulab/sbc-mcm8pv2-usbdev.dtbo \
     compulab/sbc-mcm8pv2-pcie.dtbo \
@@ -43,4 +45,6 @@ COMPULAB_MCM_IMX8PV2_DEVICETREES = " \
     compulab/mcm-imx8pv2_mipi-csi1-ov5647.dtbo \
     compulab/mcm-imx8pv2_mipi-csi1-ar0521.dtbo \
     compulab/mcm-imx8pv2_mipi-csi1-ar0234.dtbo \
+    compulab/mcm-imx8pv2_mipi-csi1-ar0830.dtbo \
+    compulab/mcm-imx8pv2_mipi-csi2-ar0830.dtbo \
 "
