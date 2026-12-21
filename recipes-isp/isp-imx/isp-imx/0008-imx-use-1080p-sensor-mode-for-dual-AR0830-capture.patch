@@ -1,0 +1,1743 @@
+From 9e38e217bf4183a2f864e8f06438778a986501db Mon Sep 17 00:00:00 2001
+From: Valentin Raevsky <valentin@compulab.co.il>
+Date: Mon, 21 Dec 2026 15:37:07 +0000
+Subject: [PATCH] imx: use 1080p sensor mode for dual AR0830 capture
+
+Add dual_ar0830_1080p and select AR0830 mode 1 for both cameras. Use this
+configuration for automatic dual AR0830 startup, and retain dual_ar0830_4k
+as a compatibility alias that explains the switch to 1080p. Single-camera
+4K configurations continue to use mode 0.
+
+Supply a provisional 1080p profile derived from the existing AR0830
+calibration, with lens shading disabled for the cropped window, and a
+matching dewarp bypass configuration. Include mode 1 in the generated
+mode lists and sensor entry template. The matching vvcam driver supplies
+the actual 1920x1080 center crop; reducing V4L2 output size alone cannot
+avoid the overlapping images observed with simultaneous 4K ISP inputs.
+
+Document the reduced field of view, clock-aware 30/25 fps timing, required
+driver support and module-only deployment procedure. Dedicated lens
+calibration remains necessary for production tuning. Mixed IMX258/AR0830
+presets still select AR0830 4K and remain outside the dual input-width
+limit.
+
+Validation: deployed the runtime files with the matching ar0830.ko on the
+target. Both dual preview layouts produced clean images at 30/25 fps with
+no reported frame loss, and single-camera 4K capture passed. Shell syntax,
+1080p XML dimensions, disabled lens shading, dewarp bypass settings and
+git diff --check also passed.
+
+Upstream-Status: Pending
+
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+---
+ .../sensor_dwe_ar0830_1080P_config.json       |   53 +
+ imx/README.ar0830.md                          |   47 +-
+ imx/run.sh                                    |   15 +-
+ imx/start_isp.sh                              |    2 +-
+ units/isi/drv/AR0830/Sensor0_Entry_ar0830.cfg |    4 +
+ .../drv/AR0830/calib/AR0830/AR0830_1080P.xml  | 1491 +++++++++++++++++
+ 6 files changed, 1601 insertions(+), 11 deletions(-)
+ create mode 100644 dewarp/dewarp_config/sensor_dwe_ar0830_1080P_config.json
+ create mode 100644 units/isi/drv/AR0830/calib/AR0830/AR0830_1080P.xml
+
+diff --git a/dewarp/dewarp_config/sensor_dwe_ar0830_1080P_config.json b/dewarp/dewarp_config/sensor_dwe_ar0830_1080P_config.json
+new file mode 100644
+index 0000000..d685dab
+--- /dev/null
++++ b/dewarp/dewarp_config/sensor_dwe_ar0830_1080P_config.json
+@@ -0,0 +1,53 @@
++{
++    "dewarpConfigArray": [
++        {
++            "source_image": {
++                "width": 1920,
++                "height": 1080
++            },
++            "dewarpType": "LENS_CORRECTION",
++            "scale": {
++                "roix": 0,
++                "roiy": 0,
++                "factor": 1.0
++            },
++            "split": {
++                "horizon_line": 540,
++                "vertical_line_up": 960,
++                "vertical_line_down": 960
++            },
++            "bypass": true,
++            "hflip": false,
++            "vflip": false,
++            "camera_matrix": [
++                1920,
++                0,
++                960,
++                0,
++                1920,
++                540,
++                0,
++                0,
++                1
++            ],
++            "distortion_coeff": [
++                0,
++                0,
++                0,
++                0,
++                0
++            ],
++            "perspective": [
++                1,
++                0,
++                0,
++                0,
++                1,
++                0,
++                0,
++                0,
++                1
++            ]
++        }
++    ]
++}
+diff --git a/imx/README.ar0830.md b/imx/README.ar0830.md
+index ee593ad..e96fe8d 100644
+--- a/imx/README.ar0830.md
++++ b/imx/README.ar0830.md
+@@ -3,6 +3,7 @@
+ This integration imports the AR0830 ISP driver and calibration from
+ `imx8mp-camera-sw-pack-ar0830/isp-imx`. Mode 0 uses `AR0830.xml` at
+ 3840x2160 and the pack's `sensor_dwe_os08a20_4K_config.json` dewarp settings.
++Mode 1 provides a 1920x1080 center crop for simultaneous capture.
+ 
+ From the installed ISP runtime directory (usually `/opt/imx8-isp/bin`), stop
+ the existing ISP service before starting one of these configurations:
+@@ -14,8 +15,8 @@ the existing ISP service before starting one of these configurations:
+ # Only the camera on MIPI-CSI2 / ISP1:
+ ./run.sh -c ar0830_4k_csi2 -lm
+ 
+-# Two AR0830 sensors, one on each connector:
+-./run.sh -c dual_ar0830_4k -lm
++# Two AR0830 sensors, one on each connector, using 1080p sensor mode:
++./run.sh -c dual_ar0830_1080p -lm
+ 
+ # IMX258 on CSI1 and AR0830 on CSI2:
+ ./run.sh -c dual_csi1_imx258_csi2_ar0830 -lm
+@@ -44,10 +45,44 @@ entry files, and starts `isp_media_server DUAL_CAMERA`. Single mode generates
+ only the selected entry and starts `CAMERA0` or `CAMERA1`.
+ 
+ `start_isp.sh` automatically selects `ar0830_4k` for one AR0830 or
+-`dual_ar0830_4k` for two. With one IMX258 and one AR0830 it selects
+-`dual_imx258_ar0830` and maps each sensor to its device-tree `csi_id`.
++`dual_ar0830_1080p` for two. The old `dual_ar0830_4k` name is a
++compatibility alias that also selects 1080p. With one IMX258 and one AR0830,
++it selects `dual_imx258_ar0830` and maps each sensor to its device-tree `csi_id`.
+ The mixed configurations select IMX258 mode 0 (1080p30) and AR0830 mode 0
+ (4K), write the corresponding `Sensor0_Entry.cfg` and `Sensor1_Entry.cfg`,
+ and launch `./isp_media_server DUAL_CAMERA`. The explicit connector variants
+-reject a sensor on the wrong connector. Mixed and dual 4K streaming throughput
+-must be validated on the target hardware.
++reject a sensor on the wrong connector. These mixed presets still request
++4K input from the AR0830; see the dual ISP input-width limitation below.
++
++On MCM-iMX8Pv2, the CSI2 AR0830 overlay uses a 16.667 MHz sensor clock
++for a 4K25 profile within the receiver clock limit; CSI1 retains 20 MHz and
++4K30. Use the matching clock-aware vvcam driver so mode 0 reports the correct
++frame rate and exposure line time. This applies to both identical and mixed
++sensor configurations. Both sensor modes use clock-adjusted timing.
++
++Dual AR0830 capture requires the matching vvcam driver with mode 1 support.
++Both inputs must be no wider than 2048 pixels for simultaneous ISP operation;
++requesting a smaller V4L2 output does not reduce the native sensor input.
++Two native 4K streams caused duplicated/overlapping images on the tested board,
++even before composition. The AR0830 4K mixed-sensor presets also exceed this
++input-width limit; they have not been converted to the new mode in this change.
++
++Mode 1 crops the central 1920x1080 region of the 3840x2160 sensor window. It
++preserves the Bayer phase, PLL and line/frame timing: 30 fps on CSI1 at 20 MHz,
++and 25 fps on CSI2 at 16.667 MHz. It reduces the field of view; it does not bin
++pixels. Mode 0 and the single-camera 4K commands remain available.
++
++`AR0830_1080P.xml` is a provisional profile derived from `AR0830.xml`. Lens
++shading is disabled because the original 4K grid does not describe the cropped
++window. The matching AR0830 1080p dewarp profile uses bypass with zero distortion.
++Dedicated crop/lens calibration is needed for production image tuning.
++
++For a module-only trial, build `ar0830.ko` against the running kernel's exact
++configuration and Module.symvers. Stop capture and `imx8-isp`, unload the vvcam
++video/ISP/DWE and media modules before `ar0830`, and replace the installed
++`updates/ar0830.ko`. Copy the updated `run.sh`, `start_isp.sh`,
++`AR0830_1080P.xml` and `sensor_dwe_ar0830_1080P_config.json` to the ISP runtime,
++run `depmod -a`, then start `imx8-isp`. No full image rebuild is needed for this
++trial. Keep backups of the module, scripts and generated sensor configuration
++files to restore them together. The matching `ar0830.drv` already queries the
++kernel's mode list and does not need rebuilding for the additional mode.
+diff --git a/imx/run.sh b/imx/run.sh
+index 0fbc91f..c1b3db4 100755
+--- a/imx/run.sh
++++ b/imx/run.sh
+@@ -40,7 +40,8 @@ USAGE+="\tdual_imx258_1080p30    - two imx258 cameras on MIPI-CSI1/2, 1920x1080,
+ USAGE+="\tar0830_4k             - single ar0830 camera on MIPI-CSI1/2, 3840x2160 (from csi_id)\n"
+ USAGE+="\tar0830_4k_csi1        - ar0830 on MIPI-CSI1 only, 3840x2160\n"
+ USAGE+="\tar0830_4k_csi2        - ar0830 on MIPI-CSI2 only, 3840x2160\n"
+-USAGE+="\tdual_ar0830_4k        - two ar0830 cameras on MIPI-CSI1/2, 3840x2160\n"
++USAGE+="\tdual_ar0830_1080p     - two ar0830 cameras, 1920x1080 center crop\n"
++USAGE+="\tdual_ar0830_4k        - compatibility alias for dual_ar0830_1080p\n"
+ USAGE+="\tdual_imx258_ar0830    - imx258 1080p30 and ar0830 4K, connector order from csi_id\n"
+ USAGE+="\tdual_csi1_imx258_csi2_ar0830 - imx258 on CSI1 and ar0830 on CSI2\n"
+ USAGE+="\tdual_csi1_ar0830_csi2_imx258 - ar0830 on CSI1 and imx258 on CSI2\n"
+@@ -136,6 +137,9 @@ write_default_mode_files () {
+ 	echo "[mode.0]" > AR0830_MODES.txt
+ 	echo "xml = \"AR0830.xml\"" >> AR0830_MODES.txt
+ 	echo "dwe = \"dewarp_config/sensor_dwe_os08a20_4K_config.json\"" >> AR0830_MODES.txt
++	echo "[mode.1]" >> AR0830_MODES.txt
++	echo "xml = \"AR0830_1080P.xml\"" >> AR0830_MODES.txt
++	echo "dwe = \"dewarp_config/sensor_dwe_ar0830_1080P_config.json\"" >> AR0830_MODES.txt
+ }
+ 
+ # write the sensonr config file
+@@ -538,13 +542,16 @@ case "$ISP_CONFIG" in
+ 			write_sensor_cfg_file "$SENSOR_CFG_FILE" \
+ 				"ar0830" "ar0830.drv" "AR0830_MODES.txt" "0"
+ 			;;
+-		dual_ar0830_4k )
++		dual_ar0830_1080p | dual_ar0830_4k )
++			if [ "$ISP_CONFIG" = "dual_ar0830_4k" ]; then
++				echo "Dual AR0830 capture uses 1080p sensor mode; dual 4K is unsupported." >&2
++			fi
+ 			MODULES=("ar0830" "${MODULES[@]}")
+ 			select_dual_sensor_camera "onsemi,ar0830"
+ 			write_sensor_cfg_file "Sensor0_Entry.cfg" \
+-				"ar0830" "ar0830.drv" "AR0830_MODES.txt" "0"
++				"ar0830" "ar0830.drv" "AR0830_MODES.txt" "1"
+ 			write_sensor_cfg_file "Sensor1_Entry.cfg" \
+-				"ar0830" "ar0830.drv" "AR0830_MODES.txt" "0"
++				"ar0830" "ar0830.drv" "AR0830_MODES.txt" "1"
+ 			;;
+ 		imx258_1080p30 | imx258_12mp30 )
+ 			MODULES=("imx258" "${MODULES[@]}")
+diff --git a/imx/start_isp.sh b/imx/start_isp.sh
+index d8606b5..dcddc3e 100755
+--- a/imx/start_isp.sh
++++ b/imx/start_isp.sh
+@@ -142,7 +142,7 @@ elif [ $NR_DEVICE_TREE_AR0830 -eq 2 ]; then
+ 
+ 	echo "Starting isp_media_server for Dual ar0830"
+ 	cd $RUNTIME_DIR
+-	exec ./run.sh -c dual_ar0830_4k -lm
++	exec ./run.sh -c dual_ar0830_1080p -lm
+ 
+ elif [ $NR_DEVICE_TREE_AR0830 -eq 1 ]; then
+ 
+diff --git a/units/isi/drv/AR0830/Sensor0_Entry_ar0830.cfg b/units/isi/drv/AR0830/Sensor0_Entry_ar0830.cfg
+index 7eebccb..eb2087b 100644
+--- a/units/isi/drv/AR0830/Sensor0_Entry_ar0830.cfg
++++ b/units/isi/drv/AR0830/Sensor0_Entry_ar0830.cfg
+@@ -5,3 +5,7 @@ mode = 0
+ [mode.0]
+ xml = "AR0830.xml"
+ dwe = "dewarp_config/sensor_dwe_os08a20_4K_config.json"
++
++[mode.1]
++xml = "AR0830_1080P.xml"
++dwe = "dewarp_config/sensor_dwe_ar0830_1080P_config.json"
+diff --git a/units/isi/drv/AR0830/calib/AR0830/AR0830_1080P.xml b/units/isi/drv/AR0830/calib/AR0830/AR0830_1080P.xml
+new file mode 100644
+index 0000000..19f7099
+--- /dev/null
++++ b/units/isi/drv/AR0830/calib/AR0830/AR0830_1080P.xml
+@@ -0,0 +1,1491 @@
++<?xml version="1.0" ?>
++<matfile>
++    <!-- Provisional center-crop profile derived from AR0830.xml.
++         Lens shading is disabled: the native 4K grid does not describe this ROI.
++         A dedicated lens calibration is required for production image tuning. -->
++    <header type="struct" size="[1 1]">
++        <creation_date index="1" type="char" size="[1 11]">
++         15-Oct-2024
++      </creation_date>
++        <creator index="1" type="char" size="[1 4]">
++         Ting
++      </creator>
++        <sensor_name index="1" type="char" size="[1 6]">
++         AR0830
++      </sensor_name>
++        <sample_name index="1" type="char" size="[1 9]">
++         8Mlens_01
++      </sample_name>
++        <generator_version index="1" type="char" size="[1 6]">
++         v2.1.1
++      </generator_version>
++        <resolution index="1" type="cell" size="[1 1]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 9]">
++               1920x1080
++            </name>
++                <id index="1" type="char" size="[1 10]">
++               0x00000001
++            </id>
++                <width index="1" type="double" size="[1 1]">
++               [ 1920]
++            </width>
++                <height index="1" type="double" size="[1 1]">
++               [ 1080]
++            </height>
++                <framerate index="1" type="cell" size="[1 3]">
++                    <cell index="1" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 6]">
++                     FPS_15
++                  </name>
++                        <fps index="1" type="double" size="[1 1]">
++                     [ 14.9916]
++                  </fps>
++                    </cell>
++                    <cell index="2" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 6]">
++                     FPS_10
++                  </name>
++                        <fps index="1" type="double" size="[1 1]">
++                     [ 9.9944]
++                  </fps>
++                    </cell>
++                    <cell index="3" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 6]">
++                     FPS_05
++                  </name>
++                        <fps index="1" type="double" size="[1 1]">
++                     [ 4.9972]
++                  </fps>
++                    </cell>
++                </framerate>
++            </cell>
++        </resolution>
++    </header>
++    <sensor type="struct" size="[1 1]">
++        <AWB index="1" type="struct" size="[1 1]">
++            <globals index="1" type="cell" size="[1 1]">
++                <cell index="1" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 9]">
++                  1920x1080
++               </name>
++                    <resolution index="1" type="char" size="[1 9]">
++                  1920x1080
++               </resolution>
++                    <SVDMeanValue index="1" type="double" size="[1 3]">
++                  [0.408588 0.392719 0.19869]
++               </SVDMeanValue>
++                    <PCAMatrix index="1" type="double" size="[3 2]">
++                  [-0.745921 0.0853822 0.660539 0.332067 -0.81202 0.47995]
++               </PCAMatrix>
++                    <CenterLine index="1" type="double" size="[1 3]">
++                  [-0.914298 -0.405042 -2.01]
++               </CenterLine>
++                    <afRg2 index="1" type="double" size="[1 16]">
++                  [0.873319 0.941467 0.998173 1.03047 1.05903 1.10772 1.14431 1.17154 1.21574 1.24955 1.28664 1.31608 1.34825 1.39024 1.4246 1.6414]
++               </afRg2>
++                    <afMaxDist2 index="1" type="double" size="[1 16]">
++                  [0.0595207 0.10477 0.115346 0.104823 0.103081 0.102915 0.100702 0.223373 0.106063 0.0908618 0.0793426 0.0689136 0.0736563 0.0603989 0.0627553 0.05318]
++               </afMaxDist2>
++                    <afRg1 index="1" type="double" size="[1 16]">
++                  [0.861908 0.959344 1.00354 1.03567 1.07321 1.11226 1.13298 1.15764 1.18171 1.21056 1.24394 1.28456 1.33663 1.38955 1.44833 1.6414]
++               </afRg1>
++                    <afMaxDist1 index="1" type="double" size="[1 16]">
++                  [0.0913425 0.10051 0.105595 0.0974818 0.0893869 0.0829418 0.0780787 0.0814521 0.0881127 0.0882112 0.093259 0.108199 0.129757 0.136516 0.100535 0.017048]
++               </afMaxDist1>
++                    <afGlobalFade2 index="1" type="double" size="[1 16]">
++                  [0.796415 0.845426 0.899025 0.93863 0.987024 1.03391 1.07748 1.12139 1.1682 1.22237 1.25426 1.29968 1.34511 1.39053 1.43596 1.4994]
++               </afGlobalFade2>
++                    <afGlobalGainDistance2 index="1" type="double" size="[1 16]">
++                  [-0.00292209 0.0648402 0.13652 0.15612 0.15431 0.15415 0.155646 0.148917 0.258946 0.148572 0.109232 0.105759 0.10138 0.0954695 0.0888429 0.072025]
++               </afGlobalGainDistance2>
++                    <afGlobalFade1 index="1" type="double" size="[1 16]">
++                  [0.8 0.853775 0.899085 0.949249 0.998528 1.0364 1.08895 1.12285 1.17309 1.21574 1.26387 1.32227 1.37044 1.40709 1.43706 1.4994]
++               </afGlobalFade1>
++                    <afGlobalGainDistance1 index="1" type="double" size="[1 16]">
++                  [0.19645 0.165934 0.144709 0.136657 0.133536 0.133666 0.122333 0.104358 0.116042 0.109609 0.12293 0.149443 0.172632 0.169468 0.143257 0.11881]
++               </afGlobalGainDistance1>
++                    <fRgProjIndoorMin index="1" type="double" size="[1 1]">
++                  [ 0.9]
++               </fRgProjIndoorMin>
++                    <fRgProjMax index="1" type="double" size="[1 1]">
++                  [ 1.4914]
++               </fRgProjMax>
++                    <fRgProjMaxSky index="1" type="double" size="[1 1]">
++                  [ 1.4994]
++               </fRgProjMaxSky>
++                    <fRgProjOutdoorMin index="1" type="double" size="[1 1]">
++                  [ 1.2342]
++               </fRgProjOutdoorMin>
++                    <awb_clip_outdoor index="1" type="char" size="[1 3]">
++                  D50
++               </awb_clip_outdoor>
++                    <K_Factor index="1" type="double" size="[1 1]">
++                  [ 4.5676]
++               </K_Factor>
++                    <afFade2 index="1" type="double" size="[1 6]">
++                  [0.75 1.28836 1.77672 2.164 2.6 3.0618]
++               </afFade2>
++                    <afCbMinRegionMax index="1" type="double" size="[1 6]">
++                  [114 114 105 95 95 90]
++               </afCbMinRegionMax>
++                    <afCrMinRegionMax index="1" type="double" size="[1 6]">
++                  [83 83 110 120 122 128]
++               </afCrMinRegionMax>
++                    <afMaxCSumRegionMax index="1" type="double" size="[1 6]">
++                  [28 27 18 16 9 9]
++               </afMaxCSumRegionMax>
++                    <afCbMinRegionMin index="1" type="double" size="[1 6]">
++                  [123 123 123 123 123 120]
++               </afCbMinRegionMin>
++                    <afCrMinRegionMin index="1" type="double" size="[1 6]">
++                  [123 123 123 123 123 126]
++               </afCrMinRegionMin>
++                    <afMaxCSumRegionMin index="1" type="double" size="[1 6]">
++                  [5 5 5 5 5 5]
++               </afMaxCSumRegionMin>
++                    <RegionSize index="1" type="double" size="[1 1]">
++                  [ 1]
++               </RegionSize>
++                    <RegionSizeInc index="1" type="double" size="[1 1]">
++                  [ 0.8]
++               </RegionSizeInc>
++                    <RegionSizeDec index="1" type="double" size="[1 1]">
++                  [ 0.05]
++               </RegionSizeDec>
++                    <IIR index="1" type="struct" size="[1 1]">
++                        <DampCoefAdd index="1" type="double" size="[1 1]">
++                     [ 0.05]
++                  </DampCoefAdd>
++                        <DampCoefSub index="1" type="double" size="[1 1]">
++                     [ 0.05]
++                  </DampCoefSub>
++                        <DampFilterThreshold index="1" type="double" size="[1 1]">
++                     [ 0.4]
++                  </DampFilterThreshold>
++                        <DampingCoefMin index="1" type="double" size="[1 1]">
++                     [ 0.5]
++                  </DampingCoefMin>
++                        <DampingCoefMax index="1" type="double" size="[1 1]">
++                     [ 0.9]
++                  </DampingCoefMax>
++                        <DampingCoefInit index="1" type="double" size="[1 1]">
++                     [ 0.5]
++                  </DampingCoefInit>
++                        <ExpPriorFilterSizeMax index="1" type="double" size="[1 1]">
++                     [ 50]
++                  </ExpPriorFilterSizeMax>
++                        <ExpPriorFilterSizeMin index="1" type="double" size="[1 1]">
++                     [ 1]
++                  </ExpPriorFilterSizeMin>
++                        <ExpPriorMiddle index="1" type="double" size="[1 1]">
++                     [ 0.5]
++                  </ExpPriorMiddle>
++                    </IIR>
++                </cell>
++            </globals>
++            <illumination index="1" type="cell" size="[1 5]">
++                <cell index="1" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 1]">
++                  A
++               </name>
++                    <doorType index="1" type="char" size="[1 6]">
++                  Indoor
++               </doorType>
++                    <GMM index="1" type="struct" size="[1 1]">
++                        <invCovMatrix index="1" type="double" size="[2 2]">
++                     [3062.55 4266.86 4266.86 9664.0884]
++                  </invCovMatrix>
++                        <GaussianScalingFactor index="1" type="double" size="[1 1]">
++                     [ 537.1496]
++                  </GaussianScalingFactor>
++                        <tau index="1" type="double" size="[1 2]">
++                     [1 1]
++                  </tau>
++                        <GaussianMeanValue index="1" type="double" size="[1 2]">
++                     [-0.0490223 -0.035623]
++                  </GaussianMeanValue>
++                    </GMM>
++                    <aLSC index="1" type="cell" size="[1 1]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <resolution index="1" type="char" size="[1 9]">
++                        1920x1080
++                     </resolution>
++                            <LSC_PROFILE_LIST index="1" type="char" size="[1 15]">
++                        1920x1080_A_100
++                     </LSC_PROFILE_LIST>
++                        </cell>
++                    </aLSC>
++                    <manualWB index="1" type="double" size="[1 4]">
++                  [1 1.038 1.038 2.904]
++               </manualWB>
++                    <manualccMatrix index="1" type="double" size="[3 3]">
++                  [2.15866 -0.559915 -0.587231 -0.656429 1.95291 -0.22336 -0.00644632 -1.70737 2.7982]
++               </manualccMatrix>
++                    <manualccOffsets index="1" type="double" size="[1 3]">
++                  [-47.1126 -52.5282 -75.4304]
++               </manualccOffsets>
++                    <awbType index="1" type="char" size="[1 4]">
++                  AUTO
++               </awbType>
++                    <sat_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <sat index="1" type="double" size="[1 4]">
++                     [100 95 90 74]
++                  </sat>
++                    </sat_CT>
++                    <vig_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <vig index="1" type="double" size="[1 4]">
++                     [100 95 90 70]
++                  </vig>
++                    </vig_CT>
++                    <aCC index="1" type="struct" size="[1 1]">
++                        <CC_PROFILE_LIST index="1" type="char" size="[1 5]">
++                     A_100
++                  </CC_PROFILE_LIST>
++                    </aCC>
++                </cell>
++                <cell index="2" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 3]">
++                  D50
++               </name>
++                    <doorType index="1" type="char" size="[1 7]">
++                  Outdoor
++               </doorType>
++                    <GMM index="1" type="struct" size="[1 1]">
++                        <invCovMatrix index="1" type="double" size="[2 2]">
++                     [477.233 324.954 324.954 2925.4969]
++                  </invCovMatrix>
++                        <GaussianScalingFactor index="1" type="double" size="[1 1]">
++                     [ 180.8038]
++                  </GaussianScalingFactor>
++                        <tau index="1" type="double" size="[1 2]">
++                     [1 1]
++                  </tau>
++                        <GaussianMeanValue index="1" type="double" size="[1 2]">
++                     [0.097267 -0.03815]
++                  </GaussianMeanValue>
++                    </GMM>
++                    <aLSC index="1" type="cell" size="[1 1]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <resolution index="1" type="char" size="[1 9]">
++                        1920x1080
++                     </resolution>
++                            <LSC_PROFILE_LIST index="1" type="char" size="[1 17]">
++                        1920x1080_D50_100
++                     </LSC_PROFILE_LIST>
++                        </cell>
++                    </aLSC>
++                    <manualWB index="1" type="double" size="[1 4]">
++                  [1.33596 1 1 1.7659]
++               </manualWB>
++                    <manualccMatrix index="1" type="double" size="[3 3]">
++                  [1.97105 -0.777191 -0.181546 -0.531579 1.99196 -0.40044 0.00211177 -0.704922 1.7992]
++               </manualccMatrix>
++                    <manualccOffsets index="1" type="double" size="[1 3]">
++                  [-50.3811 -60.3834 -71.3632]
++               </manualccOffsets>
++                    <awbType index="1" type="char" size="[1 4]">
++                  AUTO
++               </awbType>
++                    <sat_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <sat index="1" type="double" size="[1 4]">
++                     [100 95 90 74]
++                  </sat>
++                    </sat_CT>
++                    <vig_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <vig index="1" type="double" size="[1 4]">
++                     [100 95 90 70]
++                  </vig>
++                    </vig_CT>
++                    <aCC index="1" type="struct" size="[1 1]">
++                        <CC_PROFILE_LIST index="1" type="char" size="[1 7]">
++                     D50_100
++                  </CC_PROFILE_LIST>
++                    </aCC>
++                </cell>
++                <cell index="3" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 3]">
++                  D65
++               </name>
++                    <doorType index="1" type="char" size="[1 7]">
++                  Outdoor
++               </doorType>
++                    <GMM index="1" type="struct" size="[1 1]">
++                        <invCovMatrix index="1" type="double" size="[2 2]">
++                     [369.044 -48.4099 -48.4099 2164.9837]
++                  </invCovMatrix>
++                        <GaussianScalingFactor index="1" type="double" size="[1 1]">
++                     [ 142.0524]
++                  </GaussianScalingFactor>
++                        <tau index="1" type="double" size="[1 2]">
++                     [1 1]
++                  </tau>
++                        <GaussianMeanValue index="1" type="double" size="[1 2]">
++                     [0.152263 -0.035623]
++                  </GaussianMeanValue>
++                    </GMM>
++                    <aLSC index="1" type="cell" size="[1 1]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <resolution index="1" type="char" size="[1 9]">
++                        1920x1080
++                     </resolution>
++                            <LSC_PROFILE_LIST index="1" type="char" size="[1 17]">
++                        1920x1080_D65_100
++                     </LSC_PROFILE_LIST>
++                        </cell>
++                    </aLSC>
++                    <manualWB index="1" type="double" size="[1 4]">
++                  [1.49668 1 1 1.5537]
++               </manualWB>
++                    <manualccMatrix index="1" type="double" size="[3 3]">
++                  [2.01471 -0.85562 -0.150383 -0.44086 1.94253 -0.46879 0.0433163 -0.775631 1.7816]
++               </manualccMatrix>
++                    <manualccOffsets index="1" type="double" size="[1 3]">
++                  [-35.6473 -42.1938 -49.4873]
++               </manualccOffsets>
++                    <awbType index="1" type="char" size="[1 4]">
++                  AUTO
++               </awbType>
++                    <sat_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <sat index="1" type="double" size="[1 4]">
++                     [100 95 90 74]
++                  </sat>
++                    </sat_CT>
++                    <vig_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <vig index="1" type="double" size="[1 4]">
++                     [100 95 90 70]
++                  </vig>
++                    </vig_CT>
++                    <aCC index="1" type="struct" size="[1 1]">
++                        <CC_PROFILE_LIST index="1" type="char" size="[1 7]">
++                     D65_100
++                  </CC_PROFILE_LIST>
++                    </aCC>
++                </cell>
++                <cell index="4" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 8]">
++                  F2 (CWF)
++               </name>
++                    <doorType index="1" type="char" size="[1 6]">
++                  Indoor
++               </doorType>
++                    <GMM index="1" type="struct" size="[1 1]">
++                        <invCovMatrix index="1" type="double" size="[2 2]">
++                     [524.964 -170.756 -170.756 1821.1997]
++                  </invCovMatrix>
++                        <GaussianScalingFactor index="1" type="double" size="[1 1]">
++                     [ 153.228]
++                  </GaussianScalingFactor>
++                        <tau index="1" type="double" size="[1 2]">
++                     [1 1]
++                  </tau>
++                        <GaussianMeanValue index="1" type="double" size="[1 2]">
++                     [0.0591957 -0.078752]
++                  </GaussianMeanValue>
++                    </GMM>
++                    <aLSC index="1" type="cell" size="[1 1]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <resolution index="1" type="char" size="[1 9]">
++                        1920x1080
++                     </resolution>
++                            <LSC_PROFILE_LIST index="1" type="char" size="[1 16]">
++                        1920x1080_F2_100
++                     </LSC_PROFILE_LIST>
++                        </cell>
++                    </aLSC>
++                    <manualWB index="1" type="double" size="[1 4]">
++                  [1.3649 1 1 2.3086]
++               </manualWB>
++                    <manualccMatrix index="1" type="double" size="[3 3]">
++                  [2.55704 -1.309 -0.235903 -0.565836 1.83196 -0.209442 -0.0132129 -0.757513 1.8478]
++               </manualccMatrix>
++                    <manualccOffsets index="1" type="double" size="[1 3]">
++                  [-49.642 -63.6526 -82.5424]
++               </manualccOffsets>
++                    <awbType index="1" type="char" size="[1 4]">
++                  AUTO
++               </awbType>
++                    <sat_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <sat index="1" type="double" size="[1 4]">
++                     [100 95 90 74]
++                  </sat>
++                    </sat_CT>
++                    <vig_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <vig index="1" type="double" size="[1 4]">
++                     [100 95 90 70]
++                  </vig>
++                    </vig_CT>
++                    <aCC index="1" type="struct" size="[1 1]">
++                        <CC_PROFILE_LIST index="1" type="char" size="[1 6]">
++                     F2_100
++                  </CC_PROFILE_LIST>
++                    </aCC>
++                </cell>
++                <cell index="5" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 10]">
++                  F11 (TL84)
++               </name>
++                    <doorType index="1" type="char" size="[1 6]">
++                  Indoor
++               </doorType>
++                    <GMM index="1" type="struct" size="[1 1]">
++                        <invCovMatrix index="1" type="double" size="[2 2]">
++                     [476.341 144.7 144.7 1811.5851]
++                  </invCovMatrix>
++                        <GaussianScalingFactor index="1" type="double" size="[1 1]">
++                     [ 146.041]
++                  </GaussianScalingFactor>
++                        <tau index="1" type="double" size="[1 2]">
++                     [1 1]
++                  </tau>
++                        <GaussianMeanValue index="1" type="double" size="[1 2]">
++                     [0.0277795 -0.051209]
++                  </GaussianMeanValue>
++                    </GMM>
++                    <aLSC index="1" type="cell" size="[1 1]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <resolution index="1" type="char" size="[1 9]">
++                        1920x1080
++                     </resolution>
++                            <LSC_PROFILE_LIST index="1" type="char" size="[1 17]">
++                        1920x1080_F11_100
++                     </LSC_PROFILE_LIST>
++                        </cell>
++                    </aLSC>
++                    <manualWB index="1" type="double" size="[1 4]">
++                  [1.17746 1 1 2.2688]
++               </manualWB>
++                    <manualccMatrix index="1" type="double" size="[3 3]">
++                  [2.12146 -0.886258 -0.219944 -0.634467 1.96522 -0.269439 0.00651423 -0.858447 1.9184]
++               </manualccMatrix>
++                    <manualccOffsets index="1" type="double" size="[1 3]">
++                  [-62.4342 -77.0222 -92.4364]
++               </manualccOffsets>
++                    <awbType index="1" type="char" size="[1 4]">
++                  AUTO
++               </awbType>
++                    <sat_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <sat index="1" type="double" size="[1 4]">
++                     [100 95 90 74]
++                  </sat>
++                    </sat_CT>
++                    <vig_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <vig index="1" type="double" size="[1 4]">
++                     [100 95 90 70]
++                  </vig>
++                    </vig_CT>
++                    <aCC index="1" type="struct" size="[1 1]">
++                        <CC_PROFILE_LIST index="1" type="char" size="[1 7]">
++                     F11_100
++                  </CC_PROFILE_LIST>
++                    </aCC>
++                </cell>
++            </illumination>
++        </AWB>
++        <LSC index="1" type="cell" size="[1 5]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 15]">
++               1920x1080_A_100
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               1920x1080
++            </resolution>
++                <illumination index="1" type="char" size="[1 1]">
++               A
++            </illumination>
++                <LSC_sectors index="1" type="double" size="[1 1]">
++               [ 16]
++            </LSC_sectors>
++                <LSC_No index="1" type="double" size="[1 1]">
++               [ 10]
++            </LSC_No>
++                <LSC_Xo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Xo>
++                <LSC_Yo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Yo>
++                <LSC_SECT_SIZE_X index="1" type="double" size="[1 8]">
++               [128 155 186 217 256 294 330 354]
++            </LSC_SECT_SIZE_X>
++                <LSC_SECT_SIZE_Y index="1" type="double" size="[1 8]">
++               [111 119 126 135 140 147 150 152]
++            </LSC_SECT_SIZE_Y>
++                <vignetting index="1" type="double" size="[1 1]">
++               [ 100]
++            </vignetting>
++                <LSC_SAMPLES_red index="1" type="double" size="[17 17]">
++               [2779 2399 2175 1962 1790 1635 1506 1451 1444 1484 1594 1774 1992 2253 2558 3061 3764 2560 2285 2077 1876 1713 1563 1449 1391 1377 1415 1521 1695 1908 2128 2514 2777 3419 2413 2190 1986 1801 1640 1496 1390 1333 1308 1352 1460 1615 1811 2050 2306 2722 3103 2302 2097 1910 1725 1575 1436 1338 1271 1243 1284 1399 1548 1742 1951 2239 2557 2901 2202 2016 1832 1661 1508 1379 1279 1203 1178 1216 1324 1480 1657 1868 2133 2436 2742 2118 1944 1767 1599 1451 1333 1219 1143 1121 1157 1263 1414 1600 1798 2049 2335 2624 2065 1889 1716 1552 1422 1295 1168 1099 1076 1116 1220 1369 1553 1750 1990 2260 2537 2030 1855 1683 1523 1393 1264 1142 1072 1048 1093 1193 1341 1516 1719 1951 2231 2507 2007 1831 1664 1507 1364 1237 1124 1055 1032 1076 1175 1317 1492 1689 1937 2218 2495 2007 1813 1650 1493 1353 1226 1112 1041 1024 1071 1161 1302 1479 1678 1928 2219 2491 2022 1823 1654 1499 1356 1227 1114 1043 1029 1079 1166 1302 1483 1692 1945 2239 2523 2087 1866 1688 1528 1383 1249 1135 1061 1047 1098 1186 1321 1509 1721 1990 2296 2613 2147 1936 1731 1565 1416 1280 1165 1086 1080 1128 1212 1356 1550 1782 2061 2391 2740 2231 1998 1787 1599 1448 1312 1200 1118 1150 1176 1249 1401 1610 1846 2144 2496 2912 2356 2075 1843 1645 1480 1350 1241 1156 1189 1219 1297 1466 1668 1925 2228 2642 3156 2579 2190 1929 1707 1534 1394 1293 1206 1213 1247 1355 1532 1742 2013 2377 2817 3517 2842 2348 2012 1768 1586 1443 1335 1261 1230 1285 1414 1591 1812 2118 2495 3098 3961]
++            </LSC_SAMPLES_red>
++                <LSC_SAMPLES_greenR index="1" type="double" size="[17 17]">
++               [2519 2201 2000 1830 1681 1558 1452 1407 1410 1438 1535 1696 1885 2103 2369 2777 3411 2328 2100 1929 1758 1628 1498 1406 1361 1353 1388 1481 1628 1818 2008 2330 2558 3123 2197 2019 1852 1694 1562 1443 1357 1311 1291 1329 1429 1564 1738 1935 2153 2507 2861 2102 1944 1783 1629 1507 1392 1310 1254 1229 1270 1369 1504 1673 1850 2088 2358 2681 2016 1868 1716 1570 1446 1341 1254 1193 1170 1204 1302 1443 1596 1771 1990 2248 2541 1941 1806 1654 1515 1397 1298 1198 1133 1116 1148 1245 1382 1544 1713 1910 2151 2426 1897 1755 1614 1475 1369 1263 1152 1091 1073 1111 1203 1339 1501 1666 1858 2084 2349 1869 1727 1585 1448 1344 1235 1127 1067 1046 1089 1182 1314 1471 1639 1830 2061 2311 1846 1708 1565 1435 1317 1209 1111 1051 1031 1073 1164 1291 1447 1614 1816 2049 2313 1843 1689 1554 1422 1308 1197 1099 1038 1024 1070 1151 1279 1436 1605 1809 2051 2309 1862 1694 1553 1424 1308 1198 1098 1037 1026 1075 1152 1275 1436 1613 1827 2072 2330 1912 1734 1582 1446 1329 1214 1116 1052 1041 1089 1168 1288 1456 1638 1860 2117 2413 1968 1791 1614 1475 1355 1238 1138 1069 1067 1112 1187 1313 1485 1682 1915 2194 2512 2033 1843 1658 1498 1373 1263 1164 1093 1127 1150 1214 1347 1531 1733 1980 2274 2668 2144 1903 1705 1533 1400 1293 1199 1124 1159 1185 1252 1407 1583 1800 2048 2407 2881 2338 2008 1781 1589 1448 1334 1247 1172 1183 1213 1311 1471 1651 1884 2195 2577 3235 2575 2153 1862 1643 1495 1376 1284 1224 1197 1247 1365 1525 1717 1987 2314 2841 3664]
++            </LSC_SAMPLES_greenR>
++                <LSC_SAMPLES_greenB index="1" type="double" size="[17 17]">
++               [2525 2214 2013 1836 1684 1560 1450 1405 1409 1437 1540 1699 1890 2120 2385 2820 3423 2346 2115 1938 1766 1630 1501 1405 1363 1351 1388 1482 1634 1830 2021 2349 2583 3159 2216 2029 1862 1700 1569 1445 1358 1310 1290 1330 1429 1568 1743 1951 2170 2536 2885 2115 1958 1792 1638 1511 1394 1310 1255 1230 1269 1374 1510 1682 1864 2109 2385 2709 2033 1881 1725 1580 1450 1345 1256 1193 1170 1206 1305 1449 1608 1783 2010 2271 2575 1958 1816 1666 1522 1403 1299 1200 1135 1114 1151 1247 1390 1553 1727 1931 2175 2450 1908 1769 1623 1483 1375 1266 1154 1092 1074 1112 1207 1344 1511 1681 1877 2108 2378 1881 1739 1595 1456 1350 1238 1130 1068 1048 1091 1185 1321 1481 1655 1845 2088 2343 1863 1720 1575 1443 1323 1214 1113 1052 1032 1076 1169 1300 1457 1628 1837 2073 2340 1857 1702 1560 1430 1311 1201 1100 1039 1024 1070 1154 1284 1447 1618 1827 2080 2329 1875 1702 1563 1430 1314 1201 1100 1037 1025 1075 1154 1280 1446 1627 1843 2095 2360 1930 1743 1586 1454 1333 1217 1116 1052 1039 1089 1171 1293 1465 1649 1880 2140 2439 1976 1799 1623 1477 1359 1240 1138 1068 1067 1113 1187 1317 1494 1696 1931 2219 2539 2046 1848 1663 1502 1375 1263 1164 1091 1126 1149 1216 1352 1541 1744 1996 2300 2692 2153 1912 1709 1535 1400 1294 1197 1122 1157 1183 1252 1408 1588 1813 2065 2434 2921 2345 2016 1784 1593 1451 1333 1244 1170 1180 1211 1310 1473 1656 1894 2207 2600 3267 2588 2155 1864 1649 1496 1373 1285 1221 1194 1243 1363 1524 1724 2000 2332 2874 3690]
++            </LSC_SAMPLES_greenB>
++                <LSC_SAMPLES_blue index="1" type="double" size="[17 17]">
++               [2537 2232 2040 1858 1712 1573 1461 1416 1416 1443 1542 1694 1887 2096 2367 2765 3310 2366 2141 1969 1804 1666 1525 1428 1379 1370 1399 1493 1641 1832 2023 2349 2569 3044 2226 2067 1898 1733 1599 1475 1381 1335 1309 1343 1444 1581 1751 1951 2177 2514 2783 2135 1993 1823 1666 1543 1420 1333 1275 1244 1285 1384 1520 1687 1865 2112 2374 2615 2051 1912 1757 1609 1475 1368 1272 1211 1178 1214 1316 1456 1605 1786 2016 2260 2463 1972 1851 1692 1545 1431 1320 1217 1146 1123 1156 1252 1385 1551 1724 1940 2164 2355 1926 1792 1648 1506 1398 1286 1167 1100 1080 1117 1213 1343 1503 1676 1879 2095 2277 1897 1765 1614 1477 1373 1256 1143 1073 1049 1092 1186 1314 1477 1645 1847 2065 2246 1876 1739 1599 1461 1342 1230 1121 1059 1034 1078 1169 1291 1445 1616 1834 2054 2242 1860 1720 1581 1447 1327 1215 1108 1045 1024 1072 1150 1275 1430 1606 1824 2049 2228 1878 1723 1580 1450 1330 1213 1111 1042 1029 1077 1150 1273 1432 1612 1836 2070 2250 1937 1766 1608 1476 1353 1235 1129 1059 1043 1092 1170 1287 1451 1637 1879 2120 2339 1991 1830 1653 1506 1384 1264 1155 1078 1073 1118 1189 1310 1483 1693 1932 2203 2436 2065 1882 1692 1529 1404 1285 1179 1097 1128 1152 1214 1343 1530 1737 1998 2271 2552 2159 1933 1732 1550 1415 1302 1200 1120 1145 1175 1237 1389 1564 1786 2044 2373 2749 2345 2036 1803 1604 1458 1338 1244 1159 1164 1198 1290 1447 1624 1855 2173 2522 3034 2570 2137 1854 1641 1488 1366 1270 1196 1169 1209 1325 1479 1667 1926 2244 2733 3432]
++            </LSC_SAMPLES_blue>
++            </cell>
++            <cell index="2" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 17]">
++               1920x1080_D50_100
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               1920x1080
++            </resolution>
++                <illumination index="1" type="char" size="[1 3]">
++               D50
++            </illumination>
++                <LSC_sectors index="1" type="double" size="[1 1]">
++               [ 16]
++            </LSC_sectors>
++                <LSC_No index="1" type="double" size="[1 1]">
++               [ 10]
++            </LSC_No>
++                <LSC_Xo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Xo>
++                <LSC_Yo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Yo>
++                <LSC_SECT_SIZE_X index="1" type="double" size="[1 8]">
++               [142 164 189 218 254 286 323 344]
++            </LSC_SECT_SIZE_X>
++                <LSC_SECT_SIZE_Y index="1" type="double" size="[1 8]">
++               [112 120 126 133 140 148 151 150]
++            </LSC_SECT_SIZE_Y>
++                <vignetting index="1" type="double" size="[1 1]">
++               [ 100]
++            </vignetting>
++                <LSC_SAMPLES_red index="1" type="double" size="[17 17]">
++               [2576 2264 2060 1865 1722 1573 1458 1412 1409 1438 1534 1693 1871 2060 2260 2534 2965 2393 2153 1971 1794 1645 1509 1405 1358 1343 1378 1473 1620 1805 1967 2215 2388 2745 2266 2067 1890 1717 1574 1444 1351 1302 1278 1314 1414 1550 1715 1905 2084 2325 2548 2184 1998 1826 1649 1520 1395 1306 1245 1219 1257 1360 1489 1659 1824 2032 2236 2417 2097 1927 1762 1602 1461 1351 1253 1190 1164 1197 1297 1435 1594 1762 1962 2164 2330 2023 1863 1695 1541 1415 1302 1197 1130 1109 1139 1236 1371 1538 1702 1893 2082 2246 1964 1804 1644 1490 1378 1260 1147 1082 1063 1096 1193 1323 1491 1655 1838 2026 2182 1934 1771 1614 1461 1354 1232 1120 1060 1035 1075 1167 1299 1461 1627 1810 2009 2158 1917 1759 1605 1459 1333 1216 1111 1048 1027 1067 1159 1286 1447 1615 1816 2014 2175 1919 1748 1601 1455 1327 1210 1105 1042 1024 1068 1153 1281 1440 1614 1811 2020 2176 1925 1751 1600 1451 1329 1207 1104 1039 1028 1075 1155 1277 1445 1621 1825 2028 2185 1976 1784 1622 1481 1351 1230 1124 1057 1045 1092 1176 1294 1466 1648 1855 2069 2238 2034 1848 1671 1520 1393 1265 1160 1086 1083 1128 1209 1333 1512 1711 1921 2139 2329 2096 1914 1728 1561 1426 1307 1200 1126 1160 1185 1251 1387 1579 1780 2002 2223 2448 2196 1963 1782 1602 1463 1347 1245 1166 1202 1229 1301 1456 1642 1852 2068 2313 2602 2352 2062 1843 1660 1512 1391 1295 1214 1227 1259 1359 1526 1704 1931 2167 2426 2850 2532 2145 1903 1702 1556 1422 1328 1262 1232 1283 1404 1568 1758 1998 2244 2570 3139]
++            </LSC_SAMPLES_red>
++                <LSC_SAMPLES_greenR index="1" type="double" size="[17 17]">
++               [2376 2086 1917 1758 1627 1510 1415 1376 1379 1401 1488 1622 1775 1931 2096 2313 2699 2207 1991 1842 1691 1571 1452 1368 1330 1320 1349 1428 1557 1717 1855 2049 2191 2516 2083 1921 1768 1625 1507 1396 1319 1280 1259 1292 1379 1495 1643 1794 1946 2133 2346 2004 1857 1714 1571 1459 1357 1279 1230 1208 1238 1329 1445 1593 1726 1891 2061 2234 1940 1800 1658 1527 1411 1315 1235 1179 1155 1183 1274 1397 1533 1674 1832 1990 2162 1867 1743 1606 1470 1367 1267 1180 1122 1103 1131 1216 1338 1487 1622 1770 1918 2084 1819 1687 1556 1427 1334 1229 1131 1074 1058 1090 1175 1291 1439 1576 1717 1867 2015 1790 1663 1528 1402 1310 1205 1108 1053 1034 1069 1153 1273 1414 1553 1697 1848 2000 1779 1656 1522 1402 1295 1189 1101 1046 1027 1065 1148 1262 1401 1546 1698 1859 2015 1783 1642 1516 1395 1287 1183 1094 1038 1024 1065 1140 1255 1398 1545 1702 1861 2016 1788 1639 1512 1393 1288 1181 1091 1034 1025 1068 1141 1245 1396 1547 1713 1872 2019 1831 1670 1531 1412 1304 1197 1106 1047 1037 1082 1155 1262 1411 1567 1734 1900 2063 1872 1726 1569 1446 1337 1224 1133 1069 1069 1112 1179 1289 1445 1615 1788 1952 2137 1930 1775 1617 1474 1361 1260 1168 1100 1135 1158 1215 1333 1500 1671 1843 2024 2240 2013 1816 1662 1509 1391 1292 1204 1136 1170 1196 1255 1395 1555 1730 1903 2098 2379 2142 1904 1713 1564 1436 1332 1253 1180 1195 1223 1308 1461 1618 1802 1999 2205 2614 2323 1985 1778 1611 1483 1372 1291 1234 1209 1252 1366 1506 1684 1881 2084 2368 2905]
++            </LSC_SAMPLES_greenR>
++                <LSC_SAMPLES_greenB index="1" type="double" size="[17 17]">
++               [2389 2093 1925 1761 1636 1511 1414 1378 1376 1400 1490 1631 1786 1944 2111 2326 2731 2211 2000 1852 1699 1572 1454 1368 1330 1321 1351 1432 1563 1727 1870 2064 2211 2522 2091 1933 1778 1632 1513 1403 1322 1281 1259 1293 1380 1502 1653 1804 1958 2154 2359 2017 1872 1723 1580 1466 1358 1281 1231 1207 1240 1334 1453 1602 1741 1905 2077 2265 1948 1814 1669 1534 1417 1320 1235 1179 1157 1184 1278 1401 1547 1686 1844 2009 2174 1879 1754 1610 1479 1372 1273 1180 1124 1104 1134 1218 1347 1493 1633 1784 1939 2094 1833 1696 1567 1436 1340 1232 1134 1075 1060 1090 1178 1299 1449 1589 1736 1882 2035 1804 1672 1536 1409 1316 1205 1110 1054 1036 1072 1158 1277 1422 1569 1713 1868 2019 1795 1661 1532 1407 1298 1194 1102 1047 1028 1066 1152 1269 1412 1557 1715 1876 2035 1796 1652 1523 1402 1292 1185 1095 1038 1024 1068 1145 1260 1405 1556 1713 1880 2031 1802 1645 1518 1400 1289 1184 1093 1034 1025 1071 1144 1254 1406 1558 1724 1889 2040 1839 1677 1540 1419 1311 1199 1107 1048 1038 1083 1159 1265 1420 1577 1748 1911 2082 1881 1732 1579 1450 1339 1227 1134 1069 1067 1113 1183 1293 1457 1625 1799 1975 2150 1934 1779 1623 1482 1365 1261 1167 1102 1138 1159 1218 1339 1512 1682 1857 2037 2256 2019 1821 1670 1513 1398 1293 1203 1135 1170 1197 1256 1399 1565 1741 1914 2116 2399 2150 1908 1719 1567 1438 1332 1253 1178 1193 1221 1315 1463 1626 1817 2008 2222 2634 2321 1998 1782 1614 1481 1375 1290 1233 1208 1255 1361 1517 1691 1883 2093 2392 2926]
++            </LSC_SAMPLES_greenB>
++                <LSC_SAMPLES_blue index="1" type="double" size="[17 17]">
++               [2378 2098 1932 1777 1638 1517 1419 1385 1375 1399 1478 1607 1760 1899 2075 2292 2612 2209 2017 1861 1708 1590 1463 1378 1337 1327 1353 1424 1548 1702 1835 2033 2170 2436 2105 1946 1793 1646 1526 1418 1336 1296 1266 1294 1380 1492 1629 1776 1933 2112 2272 2025 1891 1734 1593 1480 1376 1294 1243 1217 1242 1334 1439 1587 1714 1885 2045 2152 1963 1828 1681 1551 1426 1337 1246 1189 1160 1186 1276 1396 1525 1659 1826 1978 2080 1889 1771 1619 1493 1391 1285 1191 1128 1106 1133 1217 1331 1475 1607 1764 1914 2010 1838 1709 1578 1446 1354 1246 1144 1079 1059 1088 1174 1286 1426 1561 1717 1849 1949 1809 1684 1549 1421 1328 1218 1116 1058 1035 1070 1149 1264 1399 1539 1690 1836 1935 1806 1677 1543 1417 1309 1204 1112 1048 1028 1065 1145 1250 1388 1525 1692 1841 1942 1802 1653 1533 1408 1303 1196 1098 1042 1024 1065 1134 1242 1379 1528 1694 1852 1942 1798 1650 1528 1410 1299 1193 1098 1036 1026 1067 1135 1234 1375 1522 1698 1853 1946 1841 1690 1549 1433 1320 1214 1114 1052 1037 1080 1149 1246 1393 1544 1726 1880 1988 1899 1747 1597 1469 1359 1243 1147 1074 1070 1110 1175 1274 1429 1597 1780 1940 2068 1949 1804 1643 1506 1388 1279 1179 1106 1133 1156 1208 1317 1483 1655 1834 2008 2151 2038 1833 1685 1522 1406 1303 1208 1130 1160 1185 1240 1373 1535 1702 1884 2059 2252 2155 1918 1727 1570 1440 1331 1250 1167 1178 1205 1284 1432 1580 1757 1957 2140 2454 2312 1986 1778 1602 1477 1365 1282 1209 1183 1218 1327 1467 1625 1814 2014 2272 2700]
++            </LSC_SAMPLES_blue>
++            </cell>
++            <cell index="3" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 17]">
++               1920x1080_D65_100
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               1920x1080
++            </resolution>
++                <illumination index="1" type="char" size="[1 3]">
++               D65
++            </illumination>
++                <LSC_sectors index="1" type="double" size="[1 1]">
++               [ 16]
++            </LSC_sectors>
++                <LSC_No index="1" type="double" size="[1 1]">
++               [ 10]
++            </LSC_No>
++                <LSC_Xo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Xo>
++                <LSC_Yo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Yo>
++                <LSC_SECT_SIZE_X index="1" type="double" size="[1 8]">
++               [136 163 188 217 251 290 325 350]
++            </LSC_SECT_SIZE_X>
++                <LSC_SECT_SIZE_Y index="1" type="double" size="[1 8]">
++               [111 120 125 135 142 145 150 152]
++            </LSC_SECT_SIZE_Y>
++                <vignetting index="1" type="double" size="[1 1]">
++               [ 100]
++            </vignetting>
++                <LSC_SAMPLES_red index="1" type="double" size="[17 17]">
++               [2646 2307 2084 1879 1709 1542 1410 1345 1321 1335 1403 1537 1675 1836 2023 2298 2719 2479 2220 2020 1822 1664 1497 1375 1306 1276 1291 1364 1487 1640 1778 2006 2175 2531 2372 2152 1949 1760 1596 1445 1327 1259 1216 1240 1318 1430 1571 1728 1900 2147 2356 2295 2091 1889 1703 1546 1403 1286 1206 1166 1189 1271 1383 1531 1670 1859 2063 2249 2216 2038 1843 1658 1498 1365 1242 1161 1118 1140 1223 1342 1476 1625 1811 2006 2177 2167 1993 1799 1618 1471 1335 1201 1117 1077 1099 1183 1301 1445 1592 1769 1963 2129 2136 1959 1772 1589 1455 1307 1166 1085 1047 1072 1153 1275 1418 1570 1747 1935 2103 2121 1937 1752 1570 1436 1287 1148 1068 1030 1057 1138 1259 1402 1555 1730 1933 2092 2118 1934 1751 1576 1425 1277 1146 1061 1024 1052 1135 1252 1391 1550 1738 1946 2120 2151 1954 1768 1589 1437 1287 1155 1068 1034 1066 1139 1259 1407 1566 1758 1980 2155 2194 1985 1801 1620 1465 1308 1171 1083 1053 1089 1160 1275 1430 1599 1802 2025 2201 2282 2048 1851 1664 1506 1347 1206 1115 1081 1116 1190 1308 1464 1642 1850 2084 2281 2362 2142 1917 1722 1561 1391 1249 1150 1124 1157 1227 1349 1516 1708 1930 2181 2384 2480 2235 2005 1786 1618 1456 1306 1200 1213 1222 1280 1413 1591 1790 2024 2277 2539 2636 2342 2083 1862 1681 1519 1372 1259 1270 1284 1345 1497 1668 1881 2120 2407 2741 2902 2485 2207 1950 1762 1592 1448 1330 1315 1330 1421 1584 1759 1985 2255 2560 3032 3166 2650 2284 2015 1821 1642 1499 1384 1330 1364 1476 1633 1817 2060 2328 2742 3326]
++            </LSC_SAMPLES_red>
++                <LSC_SAMPLES_greenR index="1" type="double" size="[17 17]">
++               [2416 2119 1927 1755 1613 1469 1364 1306 1290 1298 1360 1470 1598 1729 1881 2112 2482 2255 2044 1875 1706 1574 1433 1331 1275 1250 1260 1321 1429 1562 1676 1867 2009 2330 2156 1980 1813 1653 1517 1390 1292 1233 1194 1216 1284 1381 1505 1631 1777 1975 2190 2086 1928 1759 1606 1475 1354 1257 1187 1150 1171 1240 1342 1467 1580 1736 1908 2091 2029 1883 1719 1570 1436 1321 1218 1146 1107 1125 1201 1307 1422 1542 1692 1856 2038 1986 1846 1685 1538 1409 1295 1179 1106 1070 1089 1162 1273 1397 1519 1663 1817 1990 1965 1819 1664 1514 1398 1269 1147 1075 1042 1066 1138 1248 1374 1500 1639 1790 1965 1950 1800 1646 1498 1382 1251 1131 1059 1025 1051 1124 1235 1358 1490 1626 1790 1955 1953 1802 1646 1506 1372 1241 1130 1055 1024 1049 1123 1228 1350 1487 1636 1804 1982 1979 1815 1662 1517 1383 1252 1136 1061 1032 1062 1128 1236 1368 1502 1657 1839 2005 2030 1842 1690 1541 1408 1270 1155 1075 1048 1084 1145 1249 1386 1527 1696 1876 2050 2090 1901 1729 1583 1446 1302 1183 1099 1073 1105 1171 1271 1413 1561 1738 1928 2127 2163 1976 1784 1628 1486 1342 1218 1128 1108 1138 1197 1305 1451 1618 1800 1999 2204 2261 2052 1857 1675 1533 1390 1264 1170 1185 1194 1243 1357 1517 1682 1875 2087 2338 2399 2152 1928 1739 1586 1453 1323 1222 1237 1245 1299 1436 1585 1768 1953 2198 2526 2634 2280 2035 1830 1658 1520 1394 1290 1279 1291 1375 1516 1670 1863 2087 2347 2806 2882 2442 2135 1902 1734 1578 1456 1359 1308 1336 1439 1579 1751 1963 2192 2544 3132]
++            </LSC_SAMPLES_greenR>
++                <LSC_SAMPLES_greenB index="1" type="double" size="[17 17]">
++               [2420 2120 1934 1758 1615 1475 1365 1309 1290 1300 1360 1479 1602 1738 1898 2128 2500 2265 2052 1877 1710 1579 1435 1332 1275 1250 1264 1324 1435 1569 1691 1874 2021 2349 2159 1990 1817 1659 1523 1393 1293 1234 1195 1217 1286 1386 1510 1641 1784 1992 2199 2095 1933 1767 1612 1478 1355 1259 1189 1150 1173 1244 1346 1473 1592 1748 1921 2110 2042 1891 1726 1575 1441 1324 1220 1146 1109 1126 1203 1312 1430 1551 1706 1869 2051 2001 1854 1692 1542 1416 1297 1181 1107 1073 1091 1167 1276 1405 1527 1673 1831 2007 1977 1824 1672 1516 1401 1273 1147 1076 1044 1067 1143 1252 1383 1508 1650 1803 1976 1960 1810 1651 1504 1388 1252 1134 1062 1026 1053 1127 1239 1366 1498 1636 1806 1969 1959 1807 1655 1509 1377 1246 1130 1057 1024 1052 1125 1235 1362 1495 1648 1814 1999 1992 1821 1668 1523 1388 1254 1140 1063 1033 1064 1131 1241 1375 1512 1670 1855 2033 2034 1851 1696 1547 1412 1275 1154 1076 1049 1085 1146 1255 1394 1535 1706 1890 2067 2101 1905 1735 1586 1449 1303 1184 1101 1073 1105 1172 1276 1419 1572 1748 1943 2141 2175 1980 1791 1631 1489 1344 1217 1129 1108 1140 1202 1308 1460 1625 1811 2015 2220 2266 2058 1862 1680 1535 1392 1267 1170 1187 1195 1245 1362 1525 1695 1886 2103 2359 2400 2156 1933 1741 1589 1451 1323 1223 1237 1247 1301 1439 1592 1774 1965 2213 2544 2633 2284 2040 1829 1664 1520 1396 1288 1277 1292 1375 1519 1680 1873 2099 2363 2825 2889 2442 2134 1911 1731 1579 1451 1358 1307 1340 1439 1584 1752 1970 2196 2560 3156]
++            </LSC_SAMPLES_greenB>
++                <LSC_SAMPLES_blue index="1" type="double" size="[17 17]">
++               [2406 2117 1936 1763 1616 1481 1368 1314 1294 1297 1358 1464 1587 1708 1876 2094 2431 2262 2056 1884 1720 1590 1443 1340 1285 1257 1263 1324 1423 1554 1666 1860 1999 2272 2156 2001 1825 1668 1532 1404 1306 1246 1204 1223 1285 1380 1501 1620 1774 1966 2125 2092 1949 1772 1616 1490 1369 1268 1199 1156 1173 1248 1340 1467 1570 1736 1904 2037 2044 1899 1732 1585 1448 1337 1229 1158 1112 1130 1201 1307 1418 1537 1697 1851 1980 2001 1864 1696 1553 1433 1307 1189 1114 1076 1093 1165 1270 1392 1513 1664 1822 1931 1977 1831 1681 1529 1413 1283 1155 1082 1045 1068 1140 1245 1368 1492 1642 1788 1909 1967 1812 1661 1510 1398 1262 1140 1063 1028 1052 1125 1230 1351 1478 1631 1785 1901 1963 1812 1656 1517 1382 1253 1136 1059 1024 1051 1122 1225 1341 1476 1633 1801 1925 1985 1820 1675 1529 1395 1262 1142 1064 1034 1062 1126 1228 1356 1491 1657 1833 1952 2032 1851 1699 1555 1420 1281 1162 1079 1049 1084 1141 1239 1372 1512 1694 1873 1990 2092 1911 1745 1594 1455 1316 1193 1105 1073 1104 1169 1263 1398 1549 1736 1922 2074 2180 1994 1805 1650 1506 1361 1230 1135 1109 1141 1198 1296 1440 1608 1805 2003 2148 2274 2073 1877 1702 1557 1409 1278 1175 1186 1194 1243 1348 1508 1678 1874 2083 2263 2409 2164 1947 1752 1596 1465 1327 1220 1228 1240 1289 1422 1569 1751 1951 2170 2428 2634 2284 2035 1832 1664 1520 1394 1279 1263 1281 1356 1493 1641 1829 2060 2292 2655 2873 2425 2118 1896 1718 1571 1442 1339 1285 1306 1408 1545 1707 1911 2138 2465 2961]
++            </LSC_SAMPLES_blue>
++            </cell>
++            <cell index="4" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 17]">
++               1920x1080_F11_100
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               1920x1080
++            </resolution>
++                <illumination index="1" type="char" size="[1 3]">
++               F11
++            </illumination>
++                <LSC_sectors index="1" type="double" size="[1 1]">
++               [ 16]
++            </LSC_sectors>
++                <LSC_No index="1" type="double" size="[1 1]">
++               [ 10]
++            </LSC_No>
++                <LSC_Xo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Xo>
++                <LSC_Yo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Yo>
++                <LSC_SECT_SIZE_X index="1" type="double" size="[1 8]">
++               [142 169 192 221 251 288 320 337]
++            </LSC_SECT_SIZE_X>
++                <LSC_SECT_SIZE_Y index="1" type="double" size="[1 8]">
++               [114 121 126 134 140 147 149 149]
++            </LSC_SECT_SIZE_Y>
++                <vignetting index="1" type="double" size="[1 1]">
++               [ 100]
++            </vignetting>
++                <LSC_SAMPLES_red index="1" type="double" size="[17 17]">
++               [2432 2123 1942 1777 1652 1525 1440 1397 1398 1433 1535 1686 1855 2033 2242 2556 3054 2255 2026 1856 1713 1578 1464 1380 1334 1327 1366 1468 1610 1780 1940 2187 2377 2802 2125 1945 1783 1645 1513 1404 1320 1271 1257 1297 1398 1537 1692 1869 2045 2318 2563 2037 1873 1716 1577 1456 1352 1265 1213 1200 1238 1338 1474 1629 1784 1985 2197 2429 1963 1811 1662 1524 1405 1303 1215 1165 1149 1184 1277 1412 1564 1718 1913 2116 2318 1899 1757 1610 1479 1367 1261 1167 1118 1105 1137 1227 1355 1510 1663 1850 2043 2228 1854 1710 1568 1438 1336 1222 1125 1076 1065 1102 1189 1313 1465 1616 1791 1976 2166 1822 1676 1535 1409 1308 1194 1103 1054 1038 1077 1164 1285 1428 1581 1751 1944 2111 1800 1657 1520 1401 1284 1178 1093 1041 1024 1064 1151 1266 1406 1554 1732 1930 2106 1801 1650 1514 1396 1280 1175 1087 1035 1025 1065 1145 1260 1397 1543 1722 1922 2093 1816 1651 1517 1398 1285 1182 1094 1036 1030 1076 1149 1259 1398 1543 1727 1921 2096 1859 1680 1543 1421 1308 1200 1111 1051 1045 1090 1167 1270 1408 1563 1737 1938 2124 1898 1728 1572 1448 1335 1230 1139 1076 1071 1116 1186 1295 1430 1594 1777 1974 2174 1955 1781 1618 1482 1364 1263 1174 1112 1141 1161 1223 1329 1473 1639 1816 2031 2247 2048 1829 1665 1514 1394 1299 1217 1150 1181 1206 1261 1383 1515 1682 1864 2081 2360 2182 1918 1715 1566 1438 1333 1262 1197 1207 1230 1309 1424 1565 1728 1929 2157 2534 2359 2000 1778 1597 1477 1369 1294 1243 1217 1256 1341 1459 1596 1774 1970 2254 2772]
++            </LSC_SAMPLES_red>
++                <LSC_SAMPLES_greenR index="1" type="double" size="[17 17]">
++               [2331 2048 1875 1730 1606 1497 1418 1382 1383 1418 1510 1654 1817 1980 2157 2438 2892 2162 1956 1808 1670 1550 1445 1365 1321 1319 1354 1451 1586 1751 1896 2114 2282 2677 2037 1882 1733 1608 1488 1390 1309 1262 1249 1291 1387 1520 1663 1821 1987 2218 2469 1958 1812 1672 1542 1435 1337 1255 1207 1193 1232 1323 1457 1605 1742 1916 2112 2337 1884 1754 1617 1494 1385 1290 1206 1159 1145 1177 1267 1397 1539 1679 1847 2029 2231 1825 1706 1569 1449 1348 1248 1158 1113 1103 1134 1216 1342 1491 1626 1787 1950 2144 1778 1662 1531 1409 1319 1210 1120 1073 1063 1098 1181 1300 1444 1581 1732 1891 2080 1755 1628 1498 1381 1291 1182 1097 1050 1036 1075 1157 1273 1413 1547 1692 1858 2030 1734 1609 1484 1376 1268 1168 1088 1039 1024 1064 1145 1260 1389 1523 1673 1843 2023 1739 1599 1480 1371 1265 1166 1084 1034 1026 1065 1139 1250 1383 1517 1668 1841 2013 1753 1606 1480 1374 1271 1173 1088 1037 1031 1074 1145 1249 1382 1515 1671 1838 2009 1787 1626 1503 1391 1288 1188 1104 1048 1041 1085 1157 1256 1387 1527 1681 1849 2039 1821 1673 1527 1413 1313 1212 1126 1066 1064 1106 1173 1273 1400 1549 1706 1883 2072 1872 1713 1566 1436 1336 1240 1157 1097 1126 1147 1201 1301 1438 1585 1740 1916 2138 1955 1757 1605 1468 1360 1273 1195 1133 1163 1185 1238 1351 1473 1626 1778 1972 2252 2091 1844 1657 1518 1405 1310 1245 1182 1190 1215 1283 1400 1524 1677 1843 2047 2436 2268 1924 1725 1554 1449 1346 1275 1228 1206 1237 1322 1434 1563 1725 1903 2162 2671]
++            </LSC_SAMPLES_greenR>
++                <LSC_SAMPLES_greenB index="1" type="double" size="[17 17]">
++               [2345 2052 1882 1735 1609 1496 1417 1378 1379 1415 1512 1656 1821 1986 2175 2452 2921 2166 1966 1813 1676 1548 1443 1363 1320 1316 1353 1448 1591 1755 1903 2130 2304 2703 2050 1889 1743 1611 1489 1388 1308 1259 1247 1289 1388 1520 1670 1831 1994 2237 2490 1971 1821 1680 1545 1438 1339 1255 1205 1192 1232 1324 1460 1611 1755 1932 2131 2358 1899 1764 1627 1500 1387 1291 1205 1158 1143 1177 1268 1402 1547 1686 1861 2049 2247 1838 1716 1575 1453 1352 1248 1159 1112 1102 1133 1219 1346 1496 1638 1801 1973 2165 1796 1672 1538 1414 1321 1211 1120 1073 1063 1099 1185 1303 1454 1590 1747 1908 2091 1763 1639 1507 1386 1298 1183 1097 1051 1037 1076 1160 1279 1418 1559 1703 1877 2057 1746 1621 1491 1379 1272 1168 1087 1040 1024 1063 1148 1262 1395 1533 1689 1863 2039 1746 1607 1488 1376 1269 1166 1085 1034 1025 1066 1141 1255 1389 1529 1681 1854 2035 1764 1610 1487 1377 1273 1173 1088 1035 1030 1073 1147 1252 1388 1522 1685 1857 2031 1799 1635 1506 1394 1291 1188 1103 1048 1038 1085 1156 1260 1391 1536 1691 1869 2050 1827 1677 1532 1416 1314 1211 1124 1064 1061 1105 1173 1276 1405 1558 1719 1896 2092 1879 1719 1570 1440 1334 1238 1156 1093 1125 1143 1202 1304 1440 1593 1750 1936 2152 1960 1761 1609 1468 1364 1272 1192 1132 1160 1182 1238 1351 1480 1633 1789 1986 2271 2096 1848 1657 1517 1403 1308 1241 1176 1186 1211 1284 1400 1526 1680 1854 2061 2457 2267 1930 1721 1559 1446 1343 1272 1224 1198 1237 1318 1435 1565 1727 1904 2185 2680]
++            </LSC_SAMPLES_greenB>
++                <LSC_SAMPLES_blue index="1" type="double" size="[17 17]">
++               [2352 2073 1916 1753 1625 1513 1423 1384 1383 1415 1506 1642 1799 1957 2141 2424 2836 2175 1997 1840 1709 1574 1464 1378 1332 1324 1361 1451 1588 1748 1887 2113 2280 2604 2072 1921 1769 1639 1517 1416 1323 1278 1258 1298 1390 1527 1664 1818 1988 2218 2398 1987 1855 1710 1570 1460 1359 1271 1221 1202 1233 1332 1456 1608 1742 1925 2113 2263 1920 1791 1651 1520 1414 1312 1220 1169 1152 1183 1270 1395 1540 1672 1857 2027 2155 1861 1739 1596 1473 1377 1263 1169 1121 1108 1136 1218 1337 1486 1623 1795 1953 2070 1808 1695 1562 1436 1345 1224 1131 1080 1065 1098 1183 1296 1442 1580 1738 1894 2003 1776 1663 1523 1410 1312 1198 1108 1057 1039 1077 1157 1270 1402 1542 1698 1847 1966 1766 1636 1511 1395 1287 1181 1095 1044 1024 1065 1143 1253 1377 1511 1678 1838 1955 1748 1627 1503 1391 1281 1176 1092 1036 1025 1064 1135 1242 1369 1505 1662 1831 1936 1770 1624 1505 1394 1285 1186 1094 1040 1031 1071 1139 1239 1368 1498 1671 1835 1940 1799 1659 1529 1410 1311 1201 1116 1050 1041 1084 1152 1248 1369 1508 1684 1840 1963 1852 1701 1555 1441 1335 1233 1139 1070 1064 1105 1170 1261 1383 1542 1711 1881 1998 1894 1751 1597 1461 1360 1258 1169 1101 1122 1146 1196 1290 1421 1573 1738 1907 2054 1970 1781 1632 1483 1372 1282 1197 1123 1148 1174 1222 1326 1452 1603 1764 1936 2135 2092 1863 1670 1526 1411 1313 1241 1166 1169 1192 1260 1370 1491 1638 1814 1993 2284 2258 1915 1714 1552 1435 1332 1260 1197 1174 1200 1278 1389 1512 1669 1832 2075 2483]
++            </LSC_SAMPLES_blue>
++            </cell>
++            <cell index="5" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 16]">
++               1920x1080_F2_100
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               1920x1080
++            </resolution>
++                <illumination index="1" type="char" size="[1 2]">
++               F2
++            </illumination>
++                <LSC_sectors index="1" type="double" size="[1 1]">
++               [ 16]
++            </LSC_sectors>
++                <LSC_No index="1" type="double" size="[1 1]">
++               [ 10]
++            </LSC_No>
++                <LSC_Xo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Xo>
++                <LSC_Yo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Yo>
++                <LSC_SECT_SIZE_X index="1" type="double" size="[1 8]">
++               [143 168 194 220 254 286 318 337]
++            </LSC_SECT_SIZE_X>
++                <LSC_SECT_SIZE_Y index="1" type="double" size="[1 8]">
++               [113 120 127 136 141 144 149 150]
++            </LSC_SECT_SIZE_Y>
++                <vignetting index="1" type="double" size="[1 1]">
++               [ 100]
++            </vignetting>
++                <LSC_SAMPLES_red index="1" type="double" size="[17 17]">
++               [2395 2118 1944 1788 1666 1539 1442 1402 1405 1427 1516 1647 1805 1968 2155 2433 2895 2249 2032 1875 1721 1598 1482 1393 1355 1342 1374 1457 1586 1747 1891 2122 2297 2672 2130 1957 1800 1656 1531 1422 1338 1295 1279 1308 1403 1517 1668 1826 1997 2244 2475 2044 1890 1739 1590 1476 1368 1290 1239 1214 1250 1340 1461 1607 1752 1940 2146 2353 1974 1832 1680 1542 1423 1324 1237 1181 1159 1187 1282 1404 1547 1693 1875 2073 2255 1919 1777 1633 1493 1386 1284 1189 1127 1109 1140 1226 1352 1501 1651 1823 2012 2188 1878 1730 1591 1455 1358 1246 1144 1086 1068 1101 1191 1310 1460 1610 1780 1959 2135 1843 1698 1557 1424 1328 1215 1116 1058 1039 1075 1160 1281 1428 1577 1744 1939 2104 1820 1682 1542 1411 1302 1195 1100 1045 1025 1063 1147 1261 1405 1557 1739 1931 2104 1829 1672 1537 1406 1299 1190 1095 1038 1024 1065 1140 1257 1402 1556 1736 1935 2110 1846 1681 1540 1416 1302 1193 1097 1038 1029 1074 1148 1258 1407 1562 1756 1955 2126 1883 1709 1562 1432 1319 1209 1113 1052 1041 1087 1162 1269 1424 1582 1774 1980 2170 1929 1754 1591 1459 1349 1230 1137 1073 1068 1112 1182 1295 1452 1626 1818 2033 2236 1982 1809 1635 1492 1372 1267 1171 1106 1141 1161 1219 1337 1504 1680 1879 2099 2346 2085 1857 1687 1529 1407 1306 1214 1146 1179 1203 1265 1404 1560 1741 1941 2190 2490 2233 1950 1744 1579 1454 1345 1261 1190 1204 1233 1321 1464 1619 1807 2030 2293 2728 2408 2039 1797 1611 1488 1377 1295 1236 1209 1257 1360 1504 1662 1856 2089 2427 2990]
++            </LSC_SAMPLES_red>
++                <LSC_SAMPLES_greenR index="1" type="double" size="[17 17]">
++               [2265 2015 1856 1718 1604 1499 1412 1382 1384 1405 1488 1606 1755 1890 2064 2304 2719 2120 1934 1799 1661 1555 1445 1372 1335 1330 1358 1431 1552 1700 1833 2022 2176 2531 2016 1868 1729 1597 1491 1393 1319 1284 1267 1296 1382 1488 1625 1763 1916 2125 2367 1935 1801 1668 1540 1440 1344 1274 1229 1207 1239 1323 1434 1572 1697 1861 2038 2241 1870 1748 1619 1496 1390 1303 1227 1174 1155 1181 1269 1386 1513 1640 1798 1969 1080 1821 1705 1571 1452 1357 1264 1178 1123 1108 1135 1216 1336 1474 1602 1747 1910 2084 1778 1661 1536 1415 1327 1227 1136 1082 1066 1099 1181 1294 1434 1565 1711 1859 2039 1752 1630 1503 1386 1301 1198 1107 1055 1038 1074 1154 1267 1404 1536 1675 1838 2005 1737 1611 1490 1375 1276 1178 1091 1043 1027 1061 1142 1252 1382 1520 1670 1835 2010 1737 1607 1487 1376 1271 1176 1089 1036 1024 1065 1137 1243 1383 1518 1673 1843 2015 1760 1609 1487 1376 1277 1177 1091 1036 1030 1073 1141 1244 1386 1526 1685 1856 2028 1789 1634 1504 1392 1290 1188 1103 1045 1039 1080 1152 1250 1392 1540 1705 1876 2067 1827 1671 1528 1412 1312 1206 1121 1061 1061 1101 1168 1271 1417 1570 1737 1921 2116 1873 1719 1564 1435 1332 1236 1150 1088 1124 1144 1199 1305 1460 1617 1783 1975 2216 1960 1762 1614 1465 1361 1272 1189 1124 1159 1184 1237 1369 1512 1671 1838 2056 2360 2102 1848 1664 1520 1406 1311 1237 1171 1187 1210 1293 1430 1571 1736 1929 1080 2589 2287 1934 1724 1553 1449 1346 1273 1218 1199 1238 1341 1476 1619 1802 1999 2312 2866]
++            </LSC_SAMPLES_greenR>
++                <LSC_SAMPLES_greenB index="1" type="double" size="[17 17]">
++               [2280 2016 1869 1717 1606 1499 1413 1376 1381 1405 1487 1611 1759 1906 2078 2316 2741 2132 1944 1801 1663 1555 1444 1367 1335 1326 1355 1432 1553 1706 1839 2036 2194 2545 2018 1874 1733 1601 1491 1389 1319 1281 1263 1296 1380 1492 1630 1775 1926 2143 2374 1942 1814 1670 1545 1441 1344 1272 1226 1206 1236 1328 1437 1577 1705 1872 2054 2258 1881 1759 1622 1500 1390 1303 1226 1173 1152 1181 1268 1389 1520 1650 1813 1988 2174 1834 1712 1577 1455 1360 1263 1179 1123 1107 1136 1218 1338 1481 1611 1766 1926 2106 1789 1668 1541 1420 1330 1228 1134 1083 1067 1099 1182 1300 1441 1576 1716 1878 2054 1766 1635 1510 1390 1304 1196 1108 1054 1037 1074 1157 1271 1410 1546 1694 1855 2023 1743 1620 1497 1378 1279 1180 1092 1043 1025 1063 1143 1255 1390 1528 1684 1851 2030 1750 1613 1493 1375 1276 1174 1088 1035 1024 1063 1138 1248 1389 1531 1685 1862 2031 1762 1614 1493 1380 1277 1176 1091 1035 1026 1072 1142 1247 1391 1534 1701 1877 2040 1799 1638 1509 1393 1294 1186 1101 1045 1037 1080 1153 1254 1401 1549 1711 1890 2086 1828 1681 1531 1413 1312 1205 1119 1059 1058 1099 1168 1272 1422 1579 1750 1937 2136 1879 1723 1568 1438 1332 1233 1148 1086 1122 1144 1198 1308 1465 1624 1799 1986 2231 1967 1766 1612 1468 1361 1269 1185 1123 1157 1180 1236 1370 1516 1678 1850 2071 2379 2107 1852 1663 1516 1404 1308 1232 1166 1182 1207 1293 1432 1574 1746 1939 2173 2623 2281 1937 1722 1558 1443 1344 1270 1213 1191 1237 1339 1475 1625 1807 2010 2328 2871]
++            </LSC_SAMPLES_greenB>
++                <LSC_SAMPLES_blue index="1" type="double" size="[17 17]">
++               [2272 2025 1881 1737 1621 1512 1415 1383 1388 1406 1485 1603 1746 1880 2048 2282 2648 2143 1953 1818 1684 1572 1458 1382 1350 1335 1362 1435 1546 1699 1820 2026 2178 2465 2024 1886 1756 1618 1517 1410 1333 1295 1270 1301 1383 1491 1622 1757 1919 2123 2281 1956 1834 1688 1564 1457 1362 1290 1242 1217 1243 1331 1431 1578 1689 1860 2040 2172 1890 1778 1642 1520 1414 1321 1239 1187 1161 1184 1271 1388 1510 1642 1803 1970 2089 1847 1729 1591 1475 1381 1280 1192 1131 1112 1139 1221 1334 1470 1601 1755 1915 2027 1798 1681 1554 1434 1350 1241 1145 1088 1069 1098 1182 1288 1428 1562 1714 1856 1974 1766 1651 1520 1404 1317 1209 1116 1058 1038 1075 1153 1263 1396 1527 1678 1838 1937 1752 1631 1509 1391 1292 1191 1100 1047 1024 1065 1140 1242 1376 1510 1668 1831 1947 1754 1624 1506 1389 1286 1187 1095 1039 1025 1063 1134 1240 1367 1511 1672 1840 1950 1759 1627 1507 1396 1287 1186 1098 1039 1029 1071 1136 1234 1370 1514 1683 1860 1958 1806 1650 1522 1407 1308 1202 1109 1050 1036 1080 1148 1243 1378 1527 1703 1874 2010 1844 1698 1554 1437 1334 1221 1135 1062 1062 1098 1166 1257 1403 1562 1745 1921 2055 1896 1747 1596 1457 1358 1251 1161 1092 1120 1143 1196 1293 1454 1611 1789 1968 2141 1978 1786 1632 1484 1374 1284 1190 1119 1149 1172 1223 1348 1494 1655 1831 2032 2260 2114 1867 1668 1530 1405 1314 1232 1153 1168 1191 1266 1405 1546 1706 1899 2110 2439 2255 1925 1716 1550 1437 1333 1254 1190 1166 1204 1303 1436 1569 1744 1946 2221 2696]
++            </LSC_SAMPLES_blue>
++            </cell>
++        </LSC>
++        <CC index="1" type="cell" size="[1 5]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 5]">
++               A_100
++            </name>
++                <saturation index="1" type="double" size="[1 1]">
++               [ 100]
++            </saturation>
++                <ccMatrix index="1" type="double" size="[3 3]">
++               [2.15866 -0.559915 -0.587231 -0.656429 1.95291 -0.22336 -0.00644632 -1.70737 2.7982]
++            </ccMatrix>
++                <ccOffsets index="1" type="double" size="[1 3]">
++               [-47.1126 -52.5282 -75.4304]
++            </ccOffsets>
++                <wb index="1" type="double" size="[1 4]">
++               [1 1.038 1.038 2.904]
++            </wb>
++            </cell>
++            <cell index="2" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 7]">
++               D50_100
++            </name>
++                <saturation index="1" type="double" size="[1 1]">
++               [ 100]
++            </saturation>
++                <ccMatrix index="1" type="double" size="[3 3]">
++               [1.97105 -0.777191 -0.181546 -0.531579 1.99196 -0.40044 0.00211177 -0.704922 1.7992]
++            </ccMatrix>
++                <ccOffsets index="1" type="double" size="[1 3]">
++               [-50.3811 -60.3834 -71.3632]
++            </ccOffsets>
++                <wb index="1" type="double" size="[1 4]">
++               [1.33596 1 1 1.7659]
++            </wb>
++            </cell>
++            <cell index="3" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 7]">
++               D65_100
++            </name>
++                <saturation index="1" type="double" size="[1 1]">
++               [ 100]
++            </saturation>
++                <ccMatrix index="1" type="double" size="[3 3]">
++               [2.01471 -0.85562 -0.150383 -0.44086 1.94253 -0.46879 0.0433163 -0.775631 1.7816]
++            </ccMatrix>
++                <ccOffsets index="1" type="double" size="[1 3]">
++               [-35.6473 -42.1938 -49.4873]
++            </ccOffsets>
++                <wb index="1" type="double" size="[1 4]">
++               [1.49668 1 1 1.5537]
++            </wb>
++            </cell>
++            <cell index="4" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 7]">
++               F11_100
++            </name>
++                <saturation index="1" type="double" size="[1 1]">
++               [ 100]
++            </saturation>
++                <ccMatrix index="1" type="double" size="[3 3]">
++               [2.12146 -0.886258 -0.219944 -0.634467 1.96522 -0.269439 0.00651423 -0.858447 1.9184]
++            </ccMatrix>
++                <ccOffsets index="1" type="double" size="[1 3]">
++               [-62.4342 -77.0222 -92.4364]
++            </ccOffsets>
++                <wb index="1" type="double" size="[1 4]">
++               [1.17746 1 1 2.2688]
++            </wb>
++            </cell>
++            <cell index="5" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 6]">
++               F2_100
++            </name>
++                <saturation index="1" type="double" size="[1 1]">
++               [ 100]
++            </saturation>
++                <ccMatrix index="1" type="double" size="[3 3]">
++               [2.55704 -1.309 -0.235903 -0.565836 1.83196 -0.209442 -0.0132129 -0.757513 1.8478]
++            </ccMatrix>
++                <ccOffsets index="1" type="double" size="[1 3]">
++               [-49.642 -63.6526 -82.5424]
++            </ccOffsets>
++                <wb index="1" type="double" size="[1 4]">
++               [1.3649 1 1 2.3086]
++            </wb>
++            </cell>
++        </CC>
++        <AF index="1" type="struct" size="[1 1]">
++            <tbd index="1" type="double" size="[1 1]">
++            [ -1]
++         </tbd>
++        </AF>
++        <AEC index="1" type="struct" size="[1 1]">
++            <SetPoint index="1" type="double" size="[1 1]">
++            [ 80]
++         </SetPoint>
++            <ClmTolerance index="1" type="double" size="[1 1]">
++            [ 20]
++         </ClmTolerance>
++            <DampOver index="1" type="double" size="[1 1]">
++            [ 0.2]
++         </DampOver>
++            <DampUnder index="1" type="double" size="[1 1]">
++            [ 0.3]
++         </DampUnder>
++            <DampOverVideo index="1" type="double" size="[1 1]">
++            [ 0.7]
++         </DampOverVideo>
++            <DampUnderVideo index="1" type="double" size="[1 1]">
++            [ 0.9]
++         </DampUnderVideo>
++            <ECM index="1" type="cell" size="[1 3]">
++                <cell index="1" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 16]">
++                  1920x1080_FPS_15
++               </name>
++                    <PrioritySchemes index="1" type="cell" size="[1 3]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 4]">
++                        fast
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 2]
++                     </SlopeA0>
++                        </cell>
++                        <cell index="2" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 6]">
++                        normal
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </SlopeA0>
++                        </cell>
++                        <cell index="3" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 4]">
++                        slow
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 2]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </SlopeA0>
++                        </cell>
++                    </PrioritySchemes>
++                </cell>
++                <cell index="2" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 16]">
++                  1920x1080_FPS_10
++               </name>
++                    <PrioritySchemes index="1" type="cell" size="[1 3]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 4]">
++                        fast
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 2]
++                     </SlopeA0>
++                        </cell>
++                        <cell index="2" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 6]">
++                        normal
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </SlopeA0>
++                        </cell>
++                        <cell index="3" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 4]">
++                        slow
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 2]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </SlopeA0>
++                        </cell>
++                    </PrioritySchemes>
++                </cell>
++                <cell index="3" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 16]">
++                  1920x1080_FPS_05
++               </name>
++                    <PrioritySchemes index="1" type="cell" size="[1 3]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 4]">
++                        fast
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </SlopeA0>
++                        </cell>
++                        <cell index="2" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 6]">
++                        normal
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 2]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 0.9]
++                     </SlopeA0>
++                        </cell>
++                        <cell index="3" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 4]">
++                        slow
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 4]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 0.9]
++                     </SlopeA0>
++                        </cell>
++                    </PrioritySchemes>
++                </cell>
++            </ECM>
++            <aFpsMaxGain index="1" type="double" size="[1 1]">
++            [ 8]
++         </aFpsMaxGain>
++        </AEC>
++        <BLS index="1" type="cell" size="[1 1]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 9]">
++               1920x1080
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               1920x1080
++            </resolution>
++                <blsData index="1" type="double" size="[1 4]">
++               [42 42 42 42]
++            </blsData>
++            </cell>
++        </BLS>
++        <DEGAMMA index="1" type="cell" size="[1 1]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 6]">
++               linear
++            </name>
++                <degamma_dx index="1" type="double" size="[1 16]">
++               [256 512 768 1024 1280 1536 1792 2048 2304 2560 2816 3072 3328 3584 1920 4096]
++            </degamma_dx>
++                <degamma_y index="1" type="double" size="[1 17]">
++               [0 256 512 768 1024 1280 1536 1792 2048 2304 2560 2816 3072 3328 3584 1920 4095]
++            </degamma_y>
++            </cell>
++        </DEGAMMA>
++        <WDR index="1" type="struct" size="[1 1]">
++            <tbd index="1" type="double" size="[1 1]">
++            [ -1]
++         </tbd>
++            <curve1 index="1" type="struct" size="[1 1]">
++                <xval index="1" type="double" size="[1 33]">
++               [-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1]
++            </xval>
++                <yval index="1" type="double" size="[1 33]">
++               [-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1]
++            </yval>
++            </curve1>
++            <curve2 index="1" type="struct" size="[1 1]">
++                <xval index="1" type="double" size="[1 33]">
++               [-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1]
++            </xval>
++                <yval index="1" type="double" size="[1 33]">
++               [-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1]
++            </yval>
++            </curve2>
++        </WDR>
++        <CAC index="1" type="cell" size="[1 1]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 9]">
++               1920x1080
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               1920x1080
++            </resolution>
++                <x_normshift index="1" type="double" size="[1 1]">
++               [ 7]
++            </x_normshift>
++                <x_normfactor index="1" type="double" size="[1 1]">
++               [ 29]
++            </x_normfactor>
++                <y_normshift index="1" type="double" size="[1 1]">
++               [ 7]
++            </y_normshift>
++                <y_normfactor index="1" type="double" size="[1 1]">
++               [ 29]
++            </y_normfactor>
++                <x_offset index="1" type="double" size="[1 1]">
++               [ 0]
++            </x_offset>
++                <y_offset index="1" type="double" size="[1 1]">
++               [ 0]
++            </y_offset>
++                <red_parameters index="1" type="double" size="[1 3]">
++               [-0.9375 1.25 -2.375]
++            </red_parameters>
++                <blue_parameters index="1" type="double" size="[1 3]">
++               [-0.25 -6.6875 6.875]
++            </blue_parameters>
++            </cell>
++        </CAC>
++        <DPF index="1" type="cell" size="[1 1]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 9]">
++               1920x1080
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               1920x1080
++            </resolution>
++                <NLL_SEGMENTATION index="1" type="double" size="[1 1]">
++               [ 1]
++            </NLL_SEGMENTATION>
++                <nll_coeff_n index="1" type="double" size="[1 17]">
++               [596 412 334 288 257 217 191 173 159 139 125 114 99 89 81 75 71]
++            </nll_coeff_n>
++                <SigmaGreen index="1" type="double" size="[1 1]">
++               [ 4]
++            </SigmaGreen>
++                <SigmaRedBlue index="1" type="double" size="[1 1]">
++               [ 4]
++            </SigmaRedBlue>
++                <Gradient index="1" type="double" size="[1 1]">
++               [ 0.15]
++            </Gradient>
++                <Offset index="1" type="double" size="[1 1]">
++               [ 0]
++            </Offset>
++                <NlGains index="1" type="double" size="[1 4]">
++               [1 1 1 1]
++            </NlGains>
++            </cell>
++        </DPF>
++        <DPCC index="1" type="cell" size="[1 1]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 9]">
++               1920x1080
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               1920x1080
++            </resolution>
++                <register index="1" type="cell" size="[1 23]">
++                    <cell index="1" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 13]">
++                     ISP_DPCC_MODE
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0004
++                  </value>
++                    </cell>
++                    <cell index="2" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_OUT_MODE
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0003
++                  </value>
++                    </cell>
++                    <cell index="3" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 16]">
++                     ISP_DPCC_SET_USE
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0007
++                  </value>
++                    </cell>
++                    <cell index="4" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 21]">
++                     ISP_DPCC_METHODS_SET1
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x1D1D
++                  </value>
++                    </cell>
++                    <cell index="5" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 21]">
++                     ISP_DPCC_METHODS_SET2
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0707
++                  </value>
++                    </cell>
++                    <cell index="6" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 21]">
++                     ISP_DPCC_METHODS_SET3
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x1F1F
++                  </value>
++                    </cell>
++                    <cell index="7" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 22]">
++                     ISP_DPCC_LINE_THRESH_1
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0808
++                  </value>
++                    </cell>
++                    <cell index="8" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 23]">
++                     ISP_DPCC_LINE_MAD_FAC_1
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0404
++                  </value>
++                    </cell>
++                    <cell index="9" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_PG_FAC_1
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0403
++                  </value>
++                    </cell>
++                    <cell index="10" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 21]">
++                     ISP_DPCC_RND_THRESH_1
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0A0A
++                  </value>
++                    </cell>
++                    <cell index="11" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_RG_FAC_1
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x2020
++                  </value>
++                    </cell>
++                    <cell index="12" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 22]">
++                     ISP_DPCC_LINE_THRESH_2
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x100C
++                  </value>
++                    </cell>
++                    <cell index="13" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 23]">
++                     ISP_DPCC_LINE_MAD_FAC_2
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x1810
++                  </value>
++                    </cell>
++                    <cell index="14" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_PG_FAC_2
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0403
++                  </value>
++                    </cell>
++                    <cell index="15" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 21]">
++                     ISP_DPCC_RND_THRESH_2
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0808
++                  </value>
++                    </cell>
++                    <cell index="16" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_RG_FAC_2
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0808
++                  </value>
++                    </cell>
++                    <cell index="17" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 22]">
++                     ISP_DPCC_LINE_THRESH_3
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x2020
++                  </value>
++                    </cell>
++                    <cell index="18" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 23]">
++                     ISP_DPCC_LINE_MAD_FAC_3
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0404
++                  </value>
++                    </cell>
++                    <cell index="19" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_PG_FAC_3
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0403
++                  </value>
++                    </cell>
++                    <cell index="20" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 21]">
++                     ISP_DPCC_RND_THRESH_3
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0806
++                  </value>
++                    </cell>
++                    <cell index="21" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_RG_FAC_3
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0404
++                  </value>
++                    </cell>
++                    <cell index="22" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 18]">
++                     ISP_DPCC_RO_LIMITS
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0A0A
++                  </value>
++                    </cell>
++                    <cell index="23" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_RND_OFFS
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0FFF
++                  </value>
++                    </cell>
++                </register>
++            </cell>
++        </DPCC>
++    </sensor>
++    <system type="struct" size="[1 1]">
++        <AFPS index="1" type="struct" size="[1 1]">
++            <aFpsDefault index="1" type="char" size="[1 2]">
++            on
++         </aFpsDefault>
++        </AFPS>
++    </system>
++    <tuning>
++        <ae enable="true" bypass="false">
++            <afps afps="false"/>
++            <flicker.period>1</flicker.period>
++            <damping.over>0.30000001</damping.over>
++            <damping.under>0.2</damping.under>
++            <set.point>90</set.point>
++            <tolerance>10</tolerance>
++            <weight>[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]</weight>
++        </ae>
++        <af enable="true">
++            <algorithm oneshot="false">2</algorithm>
++            <length>0</length>
++            <mode>2</mode>
++        </af>
++        <avs/>
++        <awb enable="true">
++            <damping>true</damping>
++            <index>4</index>
++            <mode>2</mode>
++        </awb>
++        <bls bypass="true">
++            <red>42</red>
++            <green.b>42</green.b>
++            <green.r>42</green.r>
++            <blue>42</blue>
++        </bls>
++        <cac enable="true"/>
++        <cnr enable="true">
++            <threshold.tc.1>3310</threshold.tc.1>
++            <threshold.tc.2>3310</threshold.tc.2>
++        </cnr>
++        <cproc enable="true">
++            <config>AQAAAAEAAAABAAAAAACAPwDeMqsAAIU/AAAAQA==</config>
++        </cproc>
++        <demosaic enable="true">
++            <mode>1</mode>
++            <threshold>0</threshold>
++        </demosaic>
++        <nr3d/>
++        <dpcc enable="true"/>
++        <dpf enable="true">
++            <gradient>0.5</gradient>
++            <offset>0</offset>
++            <minimum.bound>2</minimum.bound>
++            <division.factor>64</division.factor>
++            <sigma.green>1</sigma.green>
++            <sigma.red.blue>1</sigma.red.blue>
++        </dpf>
++        <ee/>
++        <gc enable="true">
++            <curve>AQAAAAAAHgBEAJQA3ABUAaoB5gEcAmwCsgLpAj4DhAO2A94D/wMAAA==</curve>
++        </gc>
++        <hdr enable="false">
++            <exposure.ratio>16</exposure.ratio>
++            <extension.bit>3</extension.bit>
++        </hdr>
++        <ie/>
++        <images>
++            <image>
++                <file></file>
++            </image>
++            <image>
++                <file></file>
++            </image>
++            <image>
++                <file></file>
++            </image>
++            <image>
++                <file></file>
++            </image>
++        </images>
++        <inputs>
++            <input>
++                <type>1</type>
++            </input>
++            <input>
++                <type>10</type>
++            </input>
++            <input>
++                <type>65520</type>
++            </input>
++            <input>
++                <type>0</type>
++            </input>
++            <index>0</index>
++        </inputs>
++        <lsc enable="false" adaptive="false"/>
++        <paths>
++            <path index="0">
++                <height>1080</height>
++                <layout>2</layout>
++                <mode>4</mode>
++                <width>1920</width>
++            </path>
++            <path index="1">
++                <height>0</height>
++                <layout>2</layout>
++                <mode>1</mode>
++                <width>0</width>
++            </path>
++            <path index="2">
++                <height>0</height>
++                <layout>2</layout>
++                <mode>1</mode>
++                <width>0</width>
++            </path>
++            <path index="3">
++                <height>0</height>
++                <layout>2</layout>
++                <mode>1</mode>
++                <width>0</width>
++            </path>
++            <path index="4">
++                <height>0</height>
++                <layout>2</layout>
++                <mode>1</mode>
++                <width>0</width>
++            </path>
++        </paths>
++        <sensors>
++            <sensor>
++                <calib.file>AR0830_1080P.xml</calib.file>
++                <driver.file>ar0830.drv</driver.file>
++                <ec>
++                    <gain>1.0957031</gain>
++                    <hdr.ratio>0</hdr.ratio>
++                    <integration.time>0.019995714</integration.time>
++                </ec>
++                <test.pattern enable="false"/>
++            </sensor>
++            <sensor>
++                <calib.file></calib.file>
++                <driver.file></driver.file>
++                <ec>
++                    <gain>0</gain>
++                    <hdr.ratio>0</hdr.ratio>
++                    <integration.time>0</integration.time>
++                </ec>
++                <test.pattern enable="false"/>
++            </sensor>
++            <sensor>
++                <calib.file></calib.file>
++                <driver.file></driver.file>
++                <ec>
++                    <gain>0</gain>
++                    <hdr.ratio>0</hdr.ratio>
++                    <integration.time>0</integration.time>
++                </ec>
++                <test.pattern enable="false"/>
++            </sensor>
++            <sensor>
++                <calib.file></calib.file>
++                <driver.file></driver.file>
++                <ec>
++                    <gain>0</gain>
++                    <hdr.ratio>0</hdr.ratio>
++                    <integration.time>0</integration.time>
++                </ec>
++                <test.pattern enable="false"/>
++            </sensor>
++        </sensors>
++        <simp enable="true"/>
++        <wb>
++            <cc.matrix>[2.2109375,-0.9296875,-0.265625,-0.609375,1.9375,-0.2578125,0.0,-0.9375,2.015625]</cc.matrix>
++            <cc.offset>
++                <blue>-88</blue>
++                <green>-71</green>
++                <red>-58</red>
++            </cc.offset>
++            <wb.gains>
++                <blue>2.4101562</blue>
++                <green.b>1</green.b>
++                <green.r>1</green.r>
++                <red>1.1640625</red>
++            </wb.gains>
++        </wb>
++        <wdr>
++            <v1 enable="true">
++                <d.y>[0,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4]</d.y>
++                <y.m>[0,124,248,372,496,620,744,868,992,1117,1241,1365,1489,1613,1737,1861,1985,2110,2234,2358,2482,2606,2730,2854,2978,3103,3227,3351,3475,3599,3723,3847,3971]</y.m>
++            </v1>
++            <v2 enable="true">
++                <strength>0</strength>
++            </v2>
++            <v3 enable="true" auto="false">
++                <gain.max>2</gain.max>
++                <strength>50</strength>
++                <strength.global>0</strength.global>
++                <table>null</table>
++            </v3>
++        </wdr>
++        <dehaze/>
++        <filter enable="true" auto="false">
++            <denoise>5</denoise>
++            <sharpen>6</sharpen>
++            <table>null</table>
++        </filter>
++        <dewarp enable="false"/>
++    </tuning>
++</matfile>
++
+-- 
+2.43.0
+

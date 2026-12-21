@@ -1,0 +1,237 @@
+From a7474105d20044ca18c4366787b7dcff9c0b4caa Mon Sep 17 00:00:00 2001
+From: Valentin Raevsky <valentin@compulab.co.il>
+Date: Mon, 21 Dec 2026 15:34:34 +0000
+Subject: [PATCH] media: ar0830: add 1080p crop mode and clock-aware timing
+
+Add mode 1 for a centered 1920x1080 RAW10 crop while retaining the existing
+4K mode 0. Apply the crop registers after common sensor initialization,
+preserving Bayer phase, PLL settings and line/frame timing. This reduces
+the sensor input width for simultaneous ISP capture, avoiding overlapping
+images observed with two native 4K inputs. The crop reduces field of view.
+
+Keep a mode table per sensor and derive frame rate and exposure line time
+from its actual reference clock. Report 30 fps with a 20 MHz clock and
+25 fps with the CSI2 overlay's 16.667 MHz clock, without changing the other
+camera's timing metadata.
+
+Validation: built ar0830.ko against the running 6.18.20 kernel artifacts
+and deployed it without rebuilding the image. With matching ISP settings,
+both dual-camera layouts produced clean images at 30/25 fps with no
+reported frame loss. Single-camera 4K capture also passed. Verified that
+the committed sources match those used for the tested module, and that
+git diff --check passes.
+
+Upstream-Status: Pending
+
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+---
+ vvcam/v4l2/sensor/ar0830/ar0830_mipi_v3.c    | 104 ++++++++++++++++++-
+ vvcam/v4l2/sensor/ar0830/ar0830_regs_1080p.h |  20 ++++
+ 2 files changed, 119 insertions(+), 5 deletions(-)
+ create mode 100644 vvcam/v4l2/sensor/ar0830/ar0830_regs_1080p.h
+
+diff --git a/vvcam/v4l2/sensor/ar0830/ar0830_mipi_v3.c b/vvcam/v4l2/sensor/ar0830/ar0830_mipi_v3.c
+index 718c9ea..a6a43e3 100644
+--- a/vvcam/v4l2/sensor/ar0830/ar0830_mipi_v3.c
++++ b/vvcam/v4l2/sensor/ar0830/ar0830_mipi_v3.c
+@@ -8,6 +8,7 @@
+ */
+ 
+ #include <linux/clk.h>
++#include <linux/math64.h>
+ #include <linux/delay.h>
+ #include <linux/of_graph.h>
+ #include <linux/device.h>
+@@ -26,12 +27,14 @@
+ #include <linux/version.h>
+ #include "vvsensor.h"
+ #include "ar0830_regs_4k.h"
++#include "ar0830_regs_1080p.h"
+ 
+ 
+ #define AR0830_VOLTAGE_ANALOG			2800000
+ #define AR0830_VOLTAGE_DIGITAL_CORE		1500000
+ #define AR0830_VOLTAGE_DIGITAL_IO		1800000
+ 
++#define AR0830_MODE_XCLK 20000000UL
+ #define AR0830_XCLK_MIN 6000000
+ #define AR0830_XCLK_MAX 48000000
+ 
+@@ -65,6 +68,7 @@ struct ar0830_capture_properties {
+ 
+ struct ar0830 {
+ 	struct i2c_client *i2c_client;
++	struct vvcam_mode_info_s *modes;
+ 	struct regulator *io_regulator;
+ 	struct regulator *core_regulator;
+ 	struct regulator *analog_regulator;
+@@ -269,9 +273,84 @@ static struct vvcam_mode_info_s par0830_mode_info[] = {
+ 		.preg_data      = ar0830_init_setting_linear_4k,
+ 		.reg_data_count = ARRAY_SIZE(ar0830_init_setting_linear_4k),
+ 	},
++	/* Center crop; retain the 4K line/frame timing and RAW10 format. */
++	{
++		.index          = 1,
++		.size           = {
++			.bounds_width  = 1920,
++			.bounds_height = 1080,
++			.top           = 0,
++			.left          = 0,
++			.width         = 1920,
++			.height        = 1080,
++		},
++		.hdr_mode       = SENSOR_MODE_LINEAR,
++		.bit_width      = 10,
++		.data_compress  = {
++			.enable = 0,
++		},
++		.bayer_pattern = BAYER_GRBG,
++		.ae_info = {
++			.def_frm_len_lines     = 0x8A8,
++			.curr_frm_len_lines    = 0x8A8 - 1,
++			.one_line_exp_time_ns  = 15069,
++
++			.max_integration_line  = 0x8A8 - 1,
++			.min_integration_line  = 8,
++
++			.max_again             = 240.45 * (1 << SENSOR_FIX_FRACBITS),//gain times
++			.min_again             = 1 * (1 << SENSOR_FIX_FRACBITS),
++			.max_dgain             = 1 * (1 << SENSOR_FIX_FRACBITS),
++			.min_dgain             = 1 * (1 << SENSOR_FIX_FRACBITS),
++			.gain_step             = 1,
++
++			.start_exposure        = 3 * 100 * (1 << SENSOR_FIX_FRACBITS),
++			.cur_fps               = 30 * (1 << SENSOR_FIX_FRACBITS),
++			.max_fps               = 30 * (1 << SENSOR_FIX_FRACBITS),
++			.min_fps               = 5 * (1 << SENSOR_FIX_FRACBITS),
++			.min_afps              = 5 * (1 << SENSOR_FIX_FRACBITS),
++			.int_update_delay_frm  = 1,
++			.gain_update_delay_frm = 1,
++		},
++		.mipi_info = {
++			.mipi_lane = 4,
++		},
++		.preg_data      = ar0830_setting_linear_1080p,
++		.reg_data_count = ARRAY_SIZE(ar0830_setting_linear_1080p),
++	},
+ 
+ };
+ 
++/* The register table timings are specified for a 20 MHz reference clock. */
++static int ar0830_init_modes(struct ar0830 *sensor)
++{
++	struct device *dev = &sensor->i2c_client->dev;
++	unsigned long rate = clk_get_rate(sensor->sensor_clk);
++	unsigned int i;
++
++	if (!rate)
++		return -EINVAL;
++
++	sensor->modes = devm_kmemdup(dev, par0830_mode_info,
++				    sizeof(par0830_mode_info), GFP_KERNEL);
++	if (!sensor->modes)
++		return -ENOMEM;
++
++	for (i = 0; i < ARRAY_SIZE(par0830_mode_info); i++) {
++		struct vvcam_ae_info_s *ae = &sensor->modes[i].ae_info;
++
++		ae->one_line_exp_time_ns = DIV_ROUND_CLOSEST_ULL(
++			(u64)ae->one_line_exp_time_ns * AR0830_MODE_XCLK, rate);
++		ae->max_fps = DIV_ROUND_CLOSEST_ULL(
++			(u64)ae->max_fps * rate, AR0830_MODE_XCLK);
++		ae->cur_fps = ae->max_fps;
++		ae->min_fps = min(ae->min_fps, ae->max_fps);
++		ae->min_afps = min(ae->min_afps, ae->max_fps);
++	}
++
++	return 0;
++}
++
+ static int ar0830_get_clk(struct ar0830 *sensor, void *clk)
+ {
+ 	struct vvcam_clk_s vvcam_clk;
+@@ -447,7 +526,7 @@ static int ar0830_query_supports(struct ar0830 *sensor, void* parry)
+ 	uint32_t support_counts = ARRAY_SIZE(par0830_mode_info);
+ 
+ 	ret = copy_to_user(&psensor_mode_arry->count, &support_counts, sizeof(support_counts));
+-	ret |= copy_to_user(&psensor_mode_arry->modes, par0830_mode_info,
++	ret |= copy_to_user(&psensor_mode_arry->modes, sensor->modes,
+ 			   sizeof(par0830_mode_info));
+ 	if (ret != 0)
+ 		ret = -ENOMEM;
+@@ -498,9 +577,9 @@ static int ar0830_set_sensor_mode(struct ar0830 *sensor, void* pmode)
+ 		return -ENOMEM;
+ 	for (i = 0; i < ARRAY_SIZE(par0830_mode_info); i++) 
+     {
+-		if (par0830_mode_info[i].index == sensor_mode.index) 
++		if (sensor->modes[i].index == sensor_mode.index)
+         {
+-			memcpy(&sensor->cur_mode, &par0830_mode_info[i],sizeof(struct vvcam_mode_info_s));
++			memcpy(&sensor->cur_mode, &sensor->modes[i],sizeof(struct vvcam_mode_info_s));
+ 			return 0;
+ 		}
+ 	}
+@@ -739,9 +818,20 @@ static int ar0830_set_fmt(struct v4l2_subdev *sd,
+ 		return -EINVAL;
+ 	}
+ 	
+-	ret |= ar0830_write_reg_arry(sensor,
++	/* Mode 1 applies its crop after the common sensor initialization. */
++	if (sensor->cur_mode.index == 1) {
++		ret = ar0830_write_reg_arry(sensor,
++			ar0830_init_setting_linear_4k,
++			ARRAY_SIZE(ar0830_init_setting_linear_4k));
++		if (ret < 0)
++			goto write_error;
++	}
++
++	ret = ar0830_write_reg_arry(sensor,
+ 		sensor->cur_mode.preg_data,
+ 		sensor->cur_mode.reg_data_count);
++
++write_error:
+ 	
+ 	if (ret < 0) {
+ 		pr_err("%s:ar0830_write_reg_arry error\n",__func__);
+@@ -1198,7 +1288,11 @@ static int ar0830_probe(struct i2c_client *client,
+ 	if (retval < 0)
+ 		goto probe_err_power_off;
+ 
+-	memcpy(&sensor->cur_mode, &par0830_mode_info[0],
++	retval = ar0830_init_modes(sensor);
++	if (retval)
++		goto probe_err_free_entiny;
++
++	memcpy(&sensor->cur_mode, &sensor->modes[0],
+ 			sizeof(struct vvcam_mode_info_s));
+ 	mutex_init(&sensor->lock);
+ 
+diff --git a/vvcam/v4l2/sensor/ar0830/ar0830_regs_1080p.h b/vvcam/v4l2/sensor/ar0830/ar0830_regs_1080p.h
+new file mode 100644
+index 0000000..c114195
+--- /dev/null
++++ b/vvcam/v4l2/sensor/ar0830/ar0830_regs_1080p.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _VVCAM_AR0830_REGS_1080P_H_
++#define _VVCAM_AR0830_REGS_1080P_H_
++
++/*
++ * Apply after ar0830_init_setting_linear_4k, while streaming is disabled.
++ * Center crop the native 3840x2160 window to 1920x1080. Even offsets preserve
++ * the GRBG Bayer phase. PLL, line length and frame length remain unchanged:
++ * 30 fps at 20 MHz xclk, 25 fps at 16.667 MHz. This is not a binned mode.
++ */
++static struct vvcam_sccb_data_with_length_s ar0830_setting_linear_1080p[] = {
++	{0x0344, 0x03C8, AR0830_REG_VALUE_16BIT}, /* X_ADDR_START: 968 */
++	{0x0348, 0x0B47, AR0830_REG_VALUE_16BIT}, /* X_ADDR_END: 2887 */
++	{0x0346, 0x0224, AR0830_REG_VALUE_16BIT}, /* Y_ADDR_START: 548 */
++	{0x034A, 0x065B, AR0830_REG_VALUE_16BIT}, /* Y_ADDR_END: 1627 */
++	{0x034C, 0x0780, AR0830_REG_VALUE_16BIT}, /* X_OUTPUT_SIZE: 1920 */
++	{0x034E, 0x0438, AR0830_REG_VALUE_16BIT}, /* Y_OUTPUT_SIZE: 1080 */
++};
++
++#endif
+-- 
+2.43.0
+

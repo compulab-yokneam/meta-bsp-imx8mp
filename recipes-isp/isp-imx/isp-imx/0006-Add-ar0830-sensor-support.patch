@@ -1,0 +1,3794 @@
+From f2904a9780a77f8e9b234503957fb6e79be35281 Mon Sep 17 00:00:00 2001
+From: Valentin Raevsky <valentin@compulab.co.il>
+Date: Sun, 20 Dec 2026 08:09:32 +0000
+Subject: [PATCH] Add ar0830 sensor support
+
+Upstream-Status: Pending
+
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+---
+ imx/README.ar0830.md                          |   39 +
+ imx/run.sh                                    |   41 +-
+ imx/start_isp.sh                              |   15 +-
+ units/isi/CMakeLists.txt                      |    2 +
+ units/isi/drv/AR0830/CMakeLists.txt           |  121 ++
+ units/isi/drv/AR0830/Sensor0_Entry_ar0830.cfg |    7 +
+ units/isi/drv/AR0830/calib/AR0830/AR0830.xml  | 1488 +++++++++++++++++
+ units/isi/drv/AR0830/calib/CMakeLists.txt     |   44 +
+ .../isi/drv/AR0830/include_priv/AR0830_priv.h |  243 +++
+ units/isi/drv/AR0830/source/AR0830.c          | 1314 +++++++++++++++
+ .../source/AR0830_mipi4lane_4k_init.txt       |  308 ++++
+ 11 files changed, 3620 insertions(+), 2 deletions(-)
+ create mode 100644 imx/README.ar0830.md
+ create mode 100644 units/isi/drv/AR0830/CMakeLists.txt
+ create mode 100644 units/isi/drv/AR0830/Sensor0_Entry_ar0830.cfg
+ create mode 100644 units/isi/drv/AR0830/calib/AR0830/AR0830.xml
+ create mode 100644 units/isi/drv/AR0830/calib/CMakeLists.txt
+ create mode 100644 units/isi/drv/AR0830/include_priv/AR0830_priv.h
+ create mode 100644 units/isi/drv/AR0830/source/AR0830.c
+ create mode 100644 units/isi/drv/AR0830/source/AR0830_mipi4lane_4k_init.txt
+
+diff --git a/imx/README.ar0830.md b/imx/README.ar0830.md
+new file mode 100644
+index 0000000..782a04a
+--- /dev/null
++++ b/imx/README.ar0830.md
+@@ -0,0 +1,39 @@
++# AR0830 cameras
++
++This integration imports the AR0830 ISP driver and calibration from
++`imx8mp-camera-sw-pack-ar0830/isp-imx`. Mode 0 uses `AR0830.xml` at
++3840x2160 and the pack's `sensor_dwe_os08a20_4K_config.json` dewarp settings.
++
++From the installed ISP runtime directory (usually `/opt/imx8-isp/bin`), stop
++the existing ISP service before starting one of these configurations:
++
++```sh
++# Only the camera on MIPI-CSI1 / ISP0:
++./run.sh -c ar0830_4k_csi1 -lm
++
++# Only the camera on MIPI-CSI2 / ISP1:
++./run.sh -c ar0830_4k_csi2 -lm
++
++# Two AR0830 sensors, one on each connector:
++./run.sh -c dual_ar0830_4k -lm
++
++# One AR0830, with its connector selected from the device tree:
++./run.sh -c ar0830_4k -lm
++```
++
++The device tree must use `compatible = "onsemi,ar0830"` and `csi_id = <0>`
++for MIPI-CSI1 or `csi_id = <1>` for MIPI-CSI2, with endpoints, clocks, reset
++and power configured for the board. The matching `ar0830` vvcam kernel
++module must be installed and both sensors must probe for dual operation.
++This repository supplies the ISP userspace support; it does not install the
++kernel driver or change the board device tree.
++
++The explicit single-connector configurations also work when both sensors
++are present. They reject a requested connector without a matching device-tree
++sensor. Dual mode requires distinct CSI IDs 0 and 1, generates both sensor
++entry files, and starts `isp_media_server DUAL_CAMERA`. Single mode generates
++only the selected entry and starts `CAMERA0` or `CAMERA1`.
++
++`start_isp.sh` automatically selects `ar0830_4k` for one AR0830 or
++`dual_ar0830_4k` for two. Dual 4K streaming throughput must be validated on
++the target hardware.
+diff --git a/imx/run.sh b/imx/run.sh
+index 6ff751a..978ea9d 100755
+--- a/imx/run.sh
++++ b/imx/run.sh
+@@ -37,6 +37,10 @@ USAGE+="\tos08a20_4khdr           - single os08a20 camera on MIPI-CSI1, 3840x216
+ USAGE+="\timx258_1080p30         - single imx258 camera on MIPI-CSI1/2, 1920x1080, 30 fps\n"
+ USAGE+="\timx258_12mp30          - legacy alias for imx258_1080p30\n"
+ USAGE+="\tdual_imx258_1080p30    - two imx258 cameras on MIPI-CSI1/2, 1920x1080, 30 fps\n"
++USAGE+="\tar0830_4k             - single ar0830 camera on MIPI-CSI1/2, 3840x2160 (from csi_id)\n"
++USAGE+="\tar0830_4k_csi1        - ar0830 on MIPI-CSI1 only, 3840x2160\n"
++USAGE+="\tar0830_4k_csi2        - ar0830 on MIPI-CSI2 only, 3840x2160\n"
++USAGE+="\tdual_ar0830_4k        - two ar0830 cameras on MIPI-CSI1/2, 3840x2160\n"
+ 
+ USAGE+="\timx219_1080p30         - single imx219 camera on MIPI-CSI1/2, 1920x1080, 30 fps\n"
+ USAGE+="\tov5647_1080p30         - single ov5647 camera on MIPI-CSI1/2, 1920x1080, 30 fps\n"
+@@ -124,6 +128,11 @@ write_default_mode_files () {
+ 	echo "[mode.3]" >> IMX258_MODES.txt
+ 	echo "xml = \"IMX258_12MP.xml\"" >> IMX258_MODES.txt
+ 	echo "dwe = \"dewarp_config/sensor_dwe_bypass_12MP_config.json\"" >> IMX258_MODES.txt
++
++	# AR0830 mode and dewarp configuration from the camera software pack.
++	echo "[mode.0]" > AR0830_MODES.txt
++	echo "xml = \"AR0830.xml\"" >> AR0830_MODES.txt
++	echo "dwe = \"dewarp_config/sensor_dwe_os08a20_4K_config.json\"" >> AR0830_MODES.txt
+ }
+ 
+ # write the sensonr config file
+@@ -152,6 +161,8 @@ write_sensor_cfg_file () {
+ 
+ select_sensor_camera () {
+ 	local SENSOR_COMPATIBLE="$1"
++	local REQUESTED_CSI_ID="$2"
++	local SENSOR_FOUND="0"
+ 	local COMPATIBLE_FILE
+ 	local CSI_ID_FILE
+ 	local CSI_ID
+@@ -160,13 +171,23 @@ select_sensor_camera () {
+ 	for COMPATIBLE_FILE in $(find "$DEVICE_TREE_ROOT" \
+ 		-name compatible 2>/dev/null | grep i2c); do
+ 		if grep -q "$SENSOR_COMPATIBLE" "$COMPATIBLE_FILE"; then
++			CSI_ID="0"
+ 			CSI_ID_FILE="${COMPATIBLE_FILE%/compatible}/csi_id"
+ 			if [ -r "$CSI_ID_FILE" ]; then
+ 				CSI_ID=$(od -An -tu1 "$CSI_ID_FILE" | awk '{print $NF}')
+ 			fi
++			if [ -n "$REQUESTED_CSI_ID" ]; then
++				[ -r "$CSI_ID_FILE" ] || continue
++				[ "$CSI_ID" = "$REQUESTED_CSI_ID" ] || continue
++			fi
++			SENSOR_FOUND="1"
+ 			break
+ 		fi
+ 	done
++	if [ -n "$REQUESTED_CSI_ID" ] && [ "$SENSOR_FOUND" != "1" ]; then
++		echo "No $SENSOR_COMPATIBLE sensor with csi_id $REQUESTED_CSI_ID" >&2
++		exit 1
++	fi
+ 
+ 	case "$CSI_ID" in
+ 		0 | 1 ) ;;
+@@ -304,7 +325,7 @@ load_modules () {
+ write_default_mode_files
+ 
+ echo "Trying configuration \"$ISP_CONFIG\"..."
+-MODULES_TO_REMOVE=("basler-camera-driver-vvcam" "os08a20" "ov2775" "imx219" "ov5647" "imx258" "${MODULES[@]}")
++MODULES_TO_REMOVE=("basler-camera-driver-vvcam" "os08a20" "ov2775" "imx219" "ov5647" "imx258" "ar0830" "${MODULES[@]}")
+ case "$ISP_CONFIG" in
+ 		basler_4k )
+ 			MODULES=("basler-camera-driver-vvcam" "${MODULES[@]}")
+@@ -481,6 +502,24 @@ case "$ISP_CONFIG" in
+ 			write_sensor_cfg_file "$SENSOR_CFG_FILE" \
+ 				"imx258" "imx258.drv" "IMX258_MODES.txt" "0"
+ 			;;
++		ar0830_4k | ar0830_4k_csi1 | ar0830_4k_csi2 )
++			MODULES=("ar0830" "${MODULES[@]}")
++			case "$ISP_CONFIG" in
++				ar0830_4k ) select_sensor_camera "onsemi,ar0830" ;;
++				ar0830_4k_csi1 ) select_sensor_camera "onsemi,ar0830" "0" ;;
++				ar0830_4k_csi2 ) select_sensor_camera "onsemi,ar0830" "1" ;;
++			esac
++			write_sensor_cfg_file "$SENSOR_CFG_FILE" \
++				"ar0830" "ar0830.drv" "AR0830_MODES.txt" "0"
++			;;
++		dual_ar0830_4k )
++			MODULES=("ar0830" "${MODULES[@]}")
++			select_dual_sensor_camera "onsemi,ar0830"
++			write_sensor_cfg_file "Sensor0_Entry.cfg" \
++				"ar0830" "ar0830.drv" "AR0830_MODES.txt" "0"
++			write_sensor_cfg_file "Sensor1_Entry.cfg" \
++				"ar0830" "ar0830.drv" "AR0830_MODES.txt" "0"
++			;;
+ 		imx258_1080p30 | imx258_12mp30 )
+ 			MODULES=("imx258" "${MODULES[@]}")
+ 			select_sensor_camera "sony,imx258"
+diff --git a/imx/start_isp.sh b/imx/start_isp.sh
+index 1b6d32b..b1738e3 100755
+--- a/imx/start_isp.sh
++++ b/imx/start_isp.sh
+@@ -20,6 +20,7 @@ NR_DEVICE_TREE_OS08A20=$(count_compatible os08a20)
+ NR_DEVICE_TREE_IMX219=$(count_compatible imx219)
+ NR_DEVICE_TREE_OV5647=$(count_compatible ov5647)
+ NR_DEVICE_TREE_IMX258=$(count_compatible imx258)
++NR_DEVICE_TREE_AR0830=$(count_compatible ar0830)
+ 
+ 
+ # check if the basler device has been enabled in the device tree
+@@ -130,8 +131,20 @@ elif [ $NR_DEVICE_TREE_IMX258 -eq 1 ]; then
+ 	cd $RUNTIME_DIR
+ 	exec ./run.sh -c imx258_1080p30 -lm
+ 
++elif [ $NR_DEVICE_TREE_AR0830 -eq 2 ]; then
++
++	echo "Starting isp_media_server for Dual ar0830"
++	cd $RUNTIME_DIR
++	exec ./run.sh -c dual_ar0830_4k -lm
++
++elif [ $NR_DEVICE_TREE_AR0830 -eq 1 ]; then
++
++	echo "Starting isp_media_server for Single ar0830"
++	cd $RUNTIME_DIR
++	exec ./run.sh -c ar0830_4k -lm
++
+ else
+ 	# no device tree found exit with code no device or address
+-	echo "No supported device tree configuration found for Basler, os08a20, imx219, ov5647, or imx258, check dtb file!" >&2
++	echo "No supported device tree configuration found for Basler, os08a20, imx219, ov5647, imx258, or ar0830, check dtb file!" >&2
+ 	exit 6
+ fi
+diff --git a/units/isi/CMakeLists.txt b/units/isi/CMakeLists.txt
+index 06e16e3..91807a7 100755
+--- a/units/isi/CMakeLists.txt
++++ b/units/isi/CMakeLists.txt
+@@ -69,6 +69,7 @@ endif( DEFINED APPSHELL_TOP_COMPILE)
+ add_subdirectory( drv/OV2775 )
+ add_subdirectory( drv/OS08a20 )
+ add_subdirectory( drv/AR1335 )
++add_subdirectory( drv/AR0830 )
+ add_subdirectory( drv/IMX219 )
+ add_subdirectory( drv/OV5647 )
+ add_subdirectory( drv/IMX258 )
+@@ -93,6 +94,7 @@ add_subdirectory( drv/OS08a20 )
+ add_subdirectory( drv/IMX219 )
+ add_subdirectory( drv/OV5647 )
+ add_subdirectory( drv/IMX258 )
++add_subdirectory( drv/AR0830 )
+ 
+ add_custom_target(copy_shell_libs_${module} ALL
+        COMMENT "##Copy isi drv cfg to shell libs"
+diff --git a/units/isi/drv/AR0830/CMakeLists.txt b/units/isi/drv/AR0830/CMakeLists.txt
+new file mode 100644
+index 0000000..ec33246
+--- /dev/null
++++ b/units/isi/drv/AR0830/CMakeLists.txt
+@@ -0,0 +1,121 @@
++cmake_minimum_required(VERSION 2.6)
++
++# define module name & interface version
++set (module ar0830)
++
++# define interface version
++set (${module}_INTERFACE_CURRENT  1)
++set (${module}_INTERFACE_REVISION 0)
++set (${module}_INTERFACE_AGE      0)
++
++# we want to compile all .c files as default
++file(GLOB libsources source/AR0830.c )
++
++# set public headers, these get installed
++file(GLOB pub_headers include/*.h)
++
++# define include paths
++include_directories(
++    include
++    include_priv
++    ${LIB_ROOT}/${CMAKE_BUILD_TYPE}/include
++    )
++
++# module specific defines
++###add_definitions(-Wno-error=unused-function)
++
++# add lib to build env
++#add_library(${module}_static STATIC ${libsources})
++add_library(${module}_shared SHARED ${libsources})
++
++#SET_TARGET_PROPERTIES(${module}_static PROPERTIES OUTPUT_NAME     ${module})
++#SET_TARGET_PROPERTIES(${module}_static PROPERTIES LINK_FLAGS      -static)
++#SET_TARGET_PROPERTIES(${module}_static PROPERTIES FRAMEWORK       TRUE PUBLIC_HEADER "${pub_headers}")
++
++SET_TARGET_PROPERTIES(${module}_shared PROPERTIES OUTPUT_NAME     ${module})
++SET_TARGET_PROPERTIES(${module}_shared PROPERTIES LINK_FLAGS      -shared)
++SET_TARGET_PROPERTIES(${module}_shared PROPERTIES SOVERSION       ${${module}_INTERFACE_CURRENT})
++SET_TARGET_PROPERTIES(${module}_shared PROPERTIES VERSION         ${${module}_INTERFACE_CURRENT}.${${module}_INTERFACE_REVISION}.${${module}_INTERFACE_AGE})
++SET_TARGET_PROPERTIES(${module}_shared PROPERTIES FRAMEWORK       TRUE PUBLIC_HEADER "${pub_headers}")
++
++# add convenience target: put sensor driver into the 'bin' output dir as well
++if ( NOT ANDROID )
++add_custom_target(${module}.drv
++                  ALL
++                  COMMAND ${CMAKE_COMMAND} -E copy ${LIB_ROOT}/${CMAKE_BUILD_TYPE}/lib/lib${module}.so.${${module}_INTERFACE_CURRENT} ${LIB_ROOT}/${CMAKE_BUILD_TYPE}/bin/${module}.drv
++                  DEPENDS ${module}_shared
++                  COMMENT "Copying ${module} driver module"
++                  )
++endif()
++
++# define lib dependencies
++#target_link_libraries(${module}_static
++#                      ${platform_libs}
++#                      ${base_libs}
++#                      ${drv_libs}
++#                      isi_shared
++#                      )
++
++# add link libs, or dlopen failed on Android
++if (ANDROID)
++if (GENERATE_PARTITION_BUILD)
++target_link_libraries(${module}_shared
++                      ${platform_libs}
++                      ${base_libs}
++                      ${drv_libs}
++                      isi_shared
++                      )
++else (GENERATE_PARTITION_BUILD)
++target_link_libraries(${module}_shared
++                      ${android_partial_platform_libs}
++                      ${android_partial_base_libs}
++                      ${android_partial_drv_libs}
++                      isi_shared
++                      )
++add_library(PrebuiltLibs SHARED IMPORTED)
++set_target_properties(PrebuiltLibs PROPERTIES IMPORTED_LOCATION ${LIB_ROOT}/${CMAKE_BUILD_TYPE}/lib/libhal.so)
++set_target_properties(PrebuiltLibs PROPERTIES IMPORTED_LOCATION ${LIB_ROOT}/${CMAKE_BUILD_TYPE}/lib/libbufferpool.so)
++set_target_properties(PrebuiltLibs PROPERTIES IMPORTED_LOCATION ${LIB_ROOT}/${CMAKE_BUILD_TYPE}/lib/libcameric_drv.so)
++target_link_libraries(${module}_shared PRIVATE PrebuiltLibs)
++endif (GENERATE_PARTITION_BUILD)
++endif (ANDROID)
++
++# define stuff to install
++#install(TARGETS ${module}_static
++#        PUBLIC_HEADER   DESTINATION ${CMAKE_INSTALL_PREFIX}/include/${module}
++#        ARCHIVE         DESTINATION ${CMAKE_INSTALL_PREFIX}/lib
++#        )
++
++install(TARGETS ${module}_shared
++        PUBLIC_HEADER   DESTINATION ${CMAKE_INSTALL_PREFIX}/include/${module}
++        ARCHIVE         DESTINATION ${CMAKE_INSTALL_PREFIX}/lib/${module}
++        LIBRARY         DESTINATION ${CMAKE_INSTALL_PREFIX}/lib/${module}
++        )
++
++# install the sensor driver as well, but to 'bin' location!
++install(FILES       ${LIB_ROOT}/${CMAKE_BUILD_TYPE}/lib/lib${module}.so.${${module}_INTERFACE_CURRENT}
++        DESTINATION ${CMAKE_INSTALL_PREFIX}/bin
++        RENAME      ${module}.drv
++        )
++
++if( DEFINED APPSHELL_TOP_COMPILE)
++add_custom_target(copy_shell_libs_${module} ALL
++       COMMENT "##Copy libs to shell libs"
++       COMMAND ${CMAKE_COMMAND} -E copy ${LIB_ROOT}/${CMAKE_BUILD_TYPE}/lib/lib${module}.so ${CMAKE_HOME_DIRECTORY}/shell_libs/ispcore/${PLATFORM}/lib${module}.so
++       #COMMAND ${CMAKE_COMMAND} -E copy_directory ${LIB_ROOT}/${CMAKE_BUILD_TYPE}/include/${module} ${CMAKE_HOME_DIRECTORY}/shell_libs/include/units_headers/${module}
++)
++add_dependencies(copy_shell_libs_${module} ${module}_shared)
++endif( DEFINED APPSHELL_TOP_COMPILE)
++if (NOT GENERATE_PARTITION_BUILD)
++add_custom_target(${module}_create_isi_dir
++                  COMMAND ${CMAKE_COMMAND} -E make_directory ${LIB_ROOT}/${CMAKE_BUILD_TYPE}/include/isi
++                  COMMENT "Create isi dir for ${module}")
++add_dependencies(${module}_create_isi_dir ${module}_shared)
++endif (NOT GENERATE_PARTITION_BUILD)
++unset(HEADER_CP_VAR)
++# create common targets for this module
++include(${UNITS_TOP_DIRECTORY}/targets.cmake)
++
++# create calib data targets
++add_subdirectory(calib)
++
+diff --git a/units/isi/drv/AR0830/Sensor0_Entry_ar0830.cfg b/units/isi/drv/AR0830/Sensor0_Entry_ar0830.cfg
+new file mode 100644
+index 0000000..7eebccb
+--- /dev/null
++++ b/units/isi/drv/AR0830/Sensor0_Entry_ar0830.cfg
+@@ -0,0 +1,7 @@
++name="ar0830"
++drv ="ar0830.drv"
++mode = 0
++
++[mode.0]
++xml = "AR0830.xml"
++dwe = "dewarp_config/sensor_dwe_os08a20_4K_config.json"
+diff --git a/units/isi/drv/AR0830/calib/AR0830/AR0830.xml b/units/isi/drv/AR0830/calib/AR0830/AR0830.xml
+new file mode 100644
+index 0000000..b713d97
+--- /dev/null
++++ b/units/isi/drv/AR0830/calib/AR0830/AR0830.xml
+@@ -0,0 +1,1488 @@
++<?xml version="1.0" ?>
++<matfile>
++    <header type="struct" size="[1 1]">
++        <creation_date index="1" type="char" size="[1 11]">
++         15-Oct-2024
++      </creation_date>
++        <creator index="1" type="char" size="[1 4]">
++         Ting
++      </creator>
++        <sensor_name index="1" type="char" size="[1 6]">
++         AR0830
++      </sensor_name>
++        <sample_name index="1" type="char" size="[1 9]">
++         8Mlens_01
++      </sample_name>
++        <generator_version index="1" type="char" size="[1 6]">
++         v2.1.1
++      </generator_version>
++        <resolution index="1" type="cell" size="[1 1]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 9]">
++               3840x2160
++            </name>
++                <id index="1" type="char" size="[1 10]">
++               0x00000001
++            </id>
++                <width index="1" type="double" size="[1 1]">
++               [ 3840]
++            </width>
++                <height index="1" type="double" size="[1 1]">
++               [ 2160]
++            </height>
++                <framerate index="1" type="cell" size="[1 3]">
++                    <cell index="1" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 6]">
++                     FPS_15
++                  </name>
++                        <fps index="1" type="double" size="[1 1]">
++                     [ 14.9916]
++                  </fps>
++                    </cell>
++                    <cell index="2" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 6]">
++                     FPS_10
++                  </name>
++                        <fps index="1" type="double" size="[1 1]">
++                     [ 9.9944]
++                  </fps>
++                    </cell>
++                    <cell index="3" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 6]">
++                     FPS_05
++                  </name>
++                        <fps index="1" type="double" size="[1 1]">
++                     [ 4.9972]
++                  </fps>
++                    </cell>
++                </framerate>
++            </cell>
++        </resolution>
++    </header>
++    <sensor type="struct" size="[1 1]">
++        <AWB index="1" type="struct" size="[1 1]">
++            <globals index="1" type="cell" size="[1 1]">
++                <cell index="1" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 9]">
++                  3840x2160
++               </name>
++                    <resolution index="1" type="char" size="[1 9]">
++                  3840x2160
++               </resolution>
++                    <SVDMeanValue index="1" type="double" size="[1 3]">
++                  [0.408588 0.392719 0.19869]
++               </SVDMeanValue>
++                    <PCAMatrix index="1" type="double" size="[3 2]">
++                  [-0.745921 0.0853822 0.660539 0.332067 -0.81202 0.47995]
++               </PCAMatrix>
++                    <CenterLine index="1" type="double" size="[1 3]">
++                  [-0.914298 -0.405042 -2.01]
++               </CenterLine>
++                    <afRg2 index="1" type="double" size="[1 16]">
++                  [0.873319 0.941467 0.998173 1.03047 1.05903 1.10772 1.14431 1.17154 1.21574 1.24955 1.28664 1.31608 1.34825 1.39024 1.4246 1.6414]
++               </afRg2>
++                    <afMaxDist2 index="1" type="double" size="[1 16]">
++                  [0.0595207 0.10477 0.115346 0.104823 0.103081 0.102915 0.100702 0.223373 0.106063 0.0908618 0.0793426 0.0689136 0.0736563 0.0603989 0.0627553 0.05318]
++               </afMaxDist2>
++                    <afRg1 index="1" type="double" size="[1 16]">
++                  [0.861908 0.959344 1.00354 1.03567 1.07321 1.11226 1.13298 1.15764 1.18171 1.21056 1.24394 1.28456 1.33663 1.38955 1.44833 1.6414]
++               </afRg1>
++                    <afMaxDist1 index="1" type="double" size="[1 16]">
++                  [0.0913425 0.10051 0.105595 0.0974818 0.0893869 0.0829418 0.0780787 0.0814521 0.0881127 0.0882112 0.093259 0.108199 0.129757 0.136516 0.100535 0.017048]
++               </afMaxDist1>
++                    <afGlobalFade2 index="1" type="double" size="[1 16]">
++                  [0.796415 0.845426 0.899025 0.93863 0.987024 1.03391 1.07748 1.12139 1.1682 1.22237 1.25426 1.29968 1.34511 1.39053 1.43596 1.4994]
++               </afGlobalFade2>
++                    <afGlobalGainDistance2 index="1" type="double" size="[1 16]">
++                  [-0.00292209 0.0648402 0.13652 0.15612 0.15431 0.15415 0.155646 0.148917 0.258946 0.148572 0.109232 0.105759 0.10138 0.0954695 0.0888429 0.072025]
++               </afGlobalGainDistance2>
++                    <afGlobalFade1 index="1" type="double" size="[1 16]">
++                  [0.8 0.853775 0.899085 0.949249 0.998528 1.0364 1.08895 1.12285 1.17309 1.21574 1.26387 1.32227 1.37044 1.40709 1.43706 1.4994]
++               </afGlobalFade1>
++                    <afGlobalGainDistance1 index="1" type="double" size="[1 16]">
++                  [0.19645 0.165934 0.144709 0.136657 0.133536 0.133666 0.122333 0.104358 0.116042 0.109609 0.12293 0.149443 0.172632 0.169468 0.143257 0.11881]
++               </afGlobalGainDistance1>
++                    <fRgProjIndoorMin index="1" type="double" size="[1 1]">
++                  [ 0.9]
++               </fRgProjIndoorMin>
++                    <fRgProjMax index="1" type="double" size="[1 1]">
++                  [ 1.4914]
++               </fRgProjMax>
++                    <fRgProjMaxSky index="1" type="double" size="[1 1]">
++                  [ 1.4994]
++               </fRgProjMaxSky>
++                    <fRgProjOutdoorMin index="1" type="double" size="[1 1]">
++                  [ 1.2342]
++               </fRgProjOutdoorMin>
++                    <awb_clip_outdoor index="1" type="char" size="[1 3]">
++                  D50
++               </awb_clip_outdoor>
++                    <K_Factor index="1" type="double" size="[1 1]">
++                  [ 4.5676]
++               </K_Factor>
++                    <afFade2 index="1" type="double" size="[1 6]">
++                  [0.75 1.28836 1.77672 2.164 2.6 3.0618]
++               </afFade2>
++                    <afCbMinRegionMax index="1" type="double" size="[1 6]">
++                  [114 114 105 95 95 90]
++               </afCbMinRegionMax>
++                    <afCrMinRegionMax index="1" type="double" size="[1 6]">
++                  [83 83 110 120 122 128]
++               </afCrMinRegionMax>
++                    <afMaxCSumRegionMax index="1" type="double" size="[1 6]">
++                  [28 27 18 16 9 9]
++               </afMaxCSumRegionMax>
++                    <afCbMinRegionMin index="1" type="double" size="[1 6]">
++                  [123 123 123 123 123 120]
++               </afCbMinRegionMin>
++                    <afCrMinRegionMin index="1" type="double" size="[1 6]">
++                  [123 123 123 123 123 126]
++               </afCrMinRegionMin>
++                    <afMaxCSumRegionMin index="1" type="double" size="[1 6]">
++                  [5 5 5 5 5 5]
++               </afMaxCSumRegionMin>
++                    <RegionSize index="1" type="double" size="[1 1]">
++                  [ 1]
++               </RegionSize>
++                    <RegionSizeInc index="1" type="double" size="[1 1]">
++                  [ 0.8]
++               </RegionSizeInc>
++                    <RegionSizeDec index="1" type="double" size="[1 1]">
++                  [ 0.05]
++               </RegionSizeDec>
++                    <IIR index="1" type="struct" size="[1 1]">
++                        <DampCoefAdd index="1" type="double" size="[1 1]">
++                     [ 0.05]
++                  </DampCoefAdd>
++                        <DampCoefSub index="1" type="double" size="[1 1]">
++                     [ 0.05]
++                  </DampCoefSub>
++                        <DampFilterThreshold index="1" type="double" size="[1 1]">
++                     [ 0.4]
++                  </DampFilterThreshold>
++                        <DampingCoefMin index="1" type="double" size="[1 1]">
++                     [ 0.5]
++                  </DampingCoefMin>
++                        <DampingCoefMax index="1" type="double" size="[1 1]">
++                     [ 0.9]
++                  </DampingCoefMax>
++                        <DampingCoefInit index="1" type="double" size="[1 1]">
++                     [ 0.5]
++                  </DampingCoefInit>
++                        <ExpPriorFilterSizeMax index="1" type="double" size="[1 1]">
++                     [ 50]
++                  </ExpPriorFilterSizeMax>
++                        <ExpPriorFilterSizeMin index="1" type="double" size="[1 1]">
++                     [ 1]
++                  </ExpPriorFilterSizeMin>
++                        <ExpPriorMiddle index="1" type="double" size="[1 1]">
++                     [ 0.5]
++                  </ExpPriorMiddle>
++                    </IIR>
++                </cell>
++            </globals>
++            <illumination index="1" type="cell" size="[1 5]">
++                <cell index="1" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 1]">
++                  A
++               </name>
++                    <doorType index="1" type="char" size="[1 6]">
++                  Indoor
++               </doorType>
++                    <GMM index="1" type="struct" size="[1 1]">
++                        <invCovMatrix index="1" type="double" size="[2 2]">
++                     [3062.55 4266.86 4266.86 9664.0884]
++                  </invCovMatrix>
++                        <GaussianScalingFactor index="1" type="double" size="[1 1]">
++                     [ 537.1496]
++                  </GaussianScalingFactor>
++                        <tau index="1" type="double" size="[1 2]">
++                     [1 1]
++                  </tau>
++                        <GaussianMeanValue index="1" type="double" size="[1 2]">
++                     [-0.0490223 -0.035623]
++                  </GaussianMeanValue>
++                    </GMM>
++                    <aLSC index="1" type="cell" size="[1 1]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <resolution index="1" type="char" size="[1 9]">
++                        3840x2160
++                     </resolution>
++                            <LSC_PROFILE_LIST index="1" type="char" size="[1 15]">
++                        3840x2160_A_100
++                     </LSC_PROFILE_LIST>
++                        </cell>
++                    </aLSC>
++                    <manualWB index="1" type="double" size="[1 4]">
++                  [1 1.038 1.038 2.904]
++               </manualWB>
++                    <manualccMatrix index="1" type="double" size="[3 3]">
++                  [2.15866 -0.559915 -0.587231 -0.656429 1.95291 -0.22336 -0.00644632 -1.70737 2.7982]
++               </manualccMatrix>
++                    <manualccOffsets index="1" type="double" size="[1 3]">
++                  [-47.1126 -52.5282 -75.4304]
++               </manualccOffsets>
++                    <awbType index="1" type="char" size="[1 4]">
++                  AUTO
++               </awbType>
++                    <sat_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <sat index="1" type="double" size="[1 4]">
++                     [100 95 90 74]
++                  </sat>
++                    </sat_CT>
++                    <vig_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <vig index="1" type="double" size="[1 4]">
++                     [100 95 90 70]
++                  </vig>
++                    </vig_CT>
++                    <aCC index="1" type="struct" size="[1 1]">
++                        <CC_PROFILE_LIST index="1" type="char" size="[1 5]">
++                     A_100
++                  </CC_PROFILE_LIST>
++                    </aCC>
++                </cell>
++                <cell index="2" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 3]">
++                  D50
++               </name>
++                    <doorType index="1" type="char" size="[1 7]">
++                  Outdoor
++               </doorType>
++                    <GMM index="1" type="struct" size="[1 1]">
++                        <invCovMatrix index="1" type="double" size="[2 2]">
++                     [477.233 324.954 324.954 2925.4969]
++                  </invCovMatrix>
++                        <GaussianScalingFactor index="1" type="double" size="[1 1]">
++                     [ 180.8038]
++                  </GaussianScalingFactor>
++                        <tau index="1" type="double" size="[1 2]">
++                     [1 1]
++                  </tau>
++                        <GaussianMeanValue index="1" type="double" size="[1 2]">
++                     [0.097267 -0.03815]
++                  </GaussianMeanValue>
++                    </GMM>
++                    <aLSC index="1" type="cell" size="[1 1]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <resolution index="1" type="char" size="[1 9]">
++                        3840x2160
++                     </resolution>
++                            <LSC_PROFILE_LIST index="1" type="char" size="[1 17]">
++                        3840x2160_D50_100
++                     </LSC_PROFILE_LIST>
++                        </cell>
++                    </aLSC>
++                    <manualWB index="1" type="double" size="[1 4]">
++                  [1.33596 1 1 1.7659]
++               </manualWB>
++                    <manualccMatrix index="1" type="double" size="[3 3]">
++                  [1.97105 -0.777191 -0.181546 -0.531579 1.99196 -0.40044 0.00211177 -0.704922 1.7992]
++               </manualccMatrix>
++                    <manualccOffsets index="1" type="double" size="[1 3]">
++                  [-50.3811 -60.3834 -71.3632]
++               </manualccOffsets>
++                    <awbType index="1" type="char" size="[1 4]">
++                  AUTO
++               </awbType>
++                    <sat_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <sat index="1" type="double" size="[1 4]">
++                     [100 95 90 74]
++                  </sat>
++                    </sat_CT>
++                    <vig_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <vig index="1" type="double" size="[1 4]">
++                     [100 95 90 70]
++                  </vig>
++                    </vig_CT>
++                    <aCC index="1" type="struct" size="[1 1]">
++                        <CC_PROFILE_LIST index="1" type="char" size="[1 7]">
++                     D50_100
++                  </CC_PROFILE_LIST>
++                    </aCC>
++                </cell>
++                <cell index="3" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 3]">
++                  D65
++               </name>
++                    <doorType index="1" type="char" size="[1 7]">
++                  Outdoor
++               </doorType>
++                    <GMM index="1" type="struct" size="[1 1]">
++                        <invCovMatrix index="1" type="double" size="[2 2]">
++                     [369.044 -48.4099 -48.4099 2164.9837]
++                  </invCovMatrix>
++                        <GaussianScalingFactor index="1" type="double" size="[1 1]">
++                     [ 142.0524]
++                  </GaussianScalingFactor>
++                        <tau index="1" type="double" size="[1 2]">
++                     [1 1]
++                  </tau>
++                        <GaussianMeanValue index="1" type="double" size="[1 2]">
++                     [0.152263 -0.035623]
++                  </GaussianMeanValue>
++                    </GMM>
++                    <aLSC index="1" type="cell" size="[1 1]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <resolution index="1" type="char" size="[1 9]">
++                        3840x2160
++                     </resolution>
++                            <LSC_PROFILE_LIST index="1" type="char" size="[1 17]">
++                        3840x2160_D65_100
++                     </LSC_PROFILE_LIST>
++                        </cell>
++                    </aLSC>
++                    <manualWB index="1" type="double" size="[1 4]">
++                  [1.49668 1 1 1.5537]
++               </manualWB>
++                    <manualccMatrix index="1" type="double" size="[3 3]">
++                  [2.01471 -0.85562 -0.150383 -0.44086 1.94253 -0.46879 0.0433163 -0.775631 1.7816]
++               </manualccMatrix>
++                    <manualccOffsets index="1" type="double" size="[1 3]">
++                  [-35.6473 -42.1938 -49.4873]
++               </manualccOffsets>
++                    <awbType index="1" type="char" size="[1 4]">
++                  AUTO
++               </awbType>
++                    <sat_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <sat index="1" type="double" size="[1 4]">
++                     [100 95 90 74]
++                  </sat>
++                    </sat_CT>
++                    <vig_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <vig index="1" type="double" size="[1 4]">
++                     [100 95 90 70]
++                  </vig>
++                    </vig_CT>
++                    <aCC index="1" type="struct" size="[1 1]">
++                        <CC_PROFILE_LIST index="1" type="char" size="[1 7]">
++                     D65_100
++                  </CC_PROFILE_LIST>
++                    </aCC>
++                </cell>
++                <cell index="4" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 8]">
++                  F2 (CWF)
++               </name>
++                    <doorType index="1" type="char" size="[1 6]">
++                  Indoor
++               </doorType>
++                    <GMM index="1" type="struct" size="[1 1]">
++                        <invCovMatrix index="1" type="double" size="[2 2]">
++                     [524.964 -170.756 -170.756 1821.1997]
++                  </invCovMatrix>
++                        <GaussianScalingFactor index="1" type="double" size="[1 1]">
++                     [ 153.228]
++                  </GaussianScalingFactor>
++                        <tau index="1" type="double" size="[1 2]">
++                     [1 1]
++                  </tau>
++                        <GaussianMeanValue index="1" type="double" size="[1 2]">
++                     [0.0591957 -0.078752]
++                  </GaussianMeanValue>
++                    </GMM>
++                    <aLSC index="1" type="cell" size="[1 1]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <resolution index="1" type="char" size="[1 9]">
++                        3840x2160
++                     </resolution>
++                            <LSC_PROFILE_LIST index="1" type="char" size="[1 16]">
++                        3840x2160_F2_100
++                     </LSC_PROFILE_LIST>
++                        </cell>
++                    </aLSC>
++                    <manualWB index="1" type="double" size="[1 4]">
++                  [1.3649 1 1 2.3086]
++               </manualWB>
++                    <manualccMatrix index="1" type="double" size="[3 3]">
++                  [2.55704 -1.309 -0.235903 -0.565836 1.83196 -0.209442 -0.0132129 -0.757513 1.8478]
++               </manualccMatrix>
++                    <manualccOffsets index="1" type="double" size="[1 3]">
++                  [-49.642 -63.6526 -82.5424]
++               </manualccOffsets>
++                    <awbType index="1" type="char" size="[1 4]">
++                  AUTO
++               </awbType>
++                    <sat_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <sat index="1" type="double" size="[1 4]">
++                     [100 95 90 74]
++                  </sat>
++                    </sat_CT>
++                    <vig_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <vig index="1" type="double" size="[1 4]">
++                     [100 95 90 70]
++                  </vig>
++                    </vig_CT>
++                    <aCC index="1" type="struct" size="[1 1]">
++                        <CC_PROFILE_LIST index="1" type="char" size="[1 6]">
++                     F2_100
++                  </CC_PROFILE_LIST>
++                    </aCC>
++                </cell>
++                <cell index="5" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 10]">
++                  F11 (TL84)
++               </name>
++                    <doorType index="1" type="char" size="[1 6]">
++                  Indoor
++               </doorType>
++                    <GMM index="1" type="struct" size="[1 1]">
++                        <invCovMatrix index="1" type="double" size="[2 2]">
++                     [476.341 144.7 144.7 1811.5851]
++                  </invCovMatrix>
++                        <GaussianScalingFactor index="1" type="double" size="[1 1]">
++                     [ 146.041]
++                  </GaussianScalingFactor>
++                        <tau index="1" type="double" size="[1 2]">
++                     [1 1]
++                  </tau>
++                        <GaussianMeanValue index="1" type="double" size="[1 2]">
++                     [0.0277795 -0.051209]
++                  </GaussianMeanValue>
++                    </GMM>
++                    <aLSC index="1" type="cell" size="[1 1]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <resolution index="1" type="char" size="[1 9]">
++                        3840x2160
++                     </resolution>
++                            <LSC_PROFILE_LIST index="1" type="char" size="[1 17]">
++                        3840x2160_F11_100
++                     </LSC_PROFILE_LIST>
++                        </cell>
++                    </aLSC>
++                    <manualWB index="1" type="double" size="[1 4]">
++                  [1.17746 1 1 2.2688]
++               </manualWB>
++                    <manualccMatrix index="1" type="double" size="[3 3]">
++                  [2.12146 -0.886258 -0.219944 -0.634467 1.96522 -0.269439 0.00651423 -0.858447 1.9184]
++               </manualccMatrix>
++                    <manualccOffsets index="1" type="double" size="[1 3]">
++                  [-62.4342 -77.0222 -92.4364]
++               </manualccOffsets>
++                    <awbType index="1" type="char" size="[1 4]">
++                  AUTO
++               </awbType>
++                    <sat_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <sat index="1" type="double" size="[1 4]">
++                     [100 95 90 74]
++                  </sat>
++                    </sat_CT>
++                    <vig_CT index="1" type="struct" size="[1 1]">
++                        <gains index="1" type="double" size="[1 4]">
++                     [1 2 4 8]
++                  </gains>
++                        <vig index="1" type="double" size="[1 4]">
++                     [100 95 90 70]
++                  </vig>
++                    </vig_CT>
++                    <aCC index="1" type="struct" size="[1 1]">
++                        <CC_PROFILE_LIST index="1" type="char" size="[1 7]">
++                     F11_100
++                  </CC_PROFILE_LIST>
++                    </aCC>
++                </cell>
++            </illumination>
++        </AWB>
++        <LSC index="1" type="cell" size="[1 5]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 15]">
++               3840x2160_A_100
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               3840x2160
++            </resolution>
++                <illumination index="1" type="char" size="[1 1]">
++               A
++            </illumination>
++                <LSC_sectors index="1" type="double" size="[1 1]">
++               [ 16]
++            </LSC_sectors>
++                <LSC_No index="1" type="double" size="[1 1]">
++               [ 10]
++            </LSC_No>
++                <LSC_Xo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Xo>
++                <LSC_Yo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Yo>
++                <LSC_SECT_SIZE_X index="1" type="double" size="[1 8]">
++               [128 155 186 217 256 294 330 354]
++            </LSC_SECT_SIZE_X>
++                <LSC_SECT_SIZE_Y index="1" type="double" size="[1 8]">
++               [111 119 126 135 140 147 150 152]
++            </LSC_SECT_SIZE_Y>
++                <vignetting index="1" type="double" size="[1 1]">
++               [ 100]
++            </vignetting>
++                <LSC_SAMPLES_red index="1" type="double" size="[17 17]">
++               [2779 2399 2175 1962 1790 1635 1506 1451 1444 1484 1594 1774 1992 2253 2558 3061 3764 2560 2285 2077 1876 1713 1563 1449 1391 1377 1415 1521 1695 1908 2128 2514 2777 3419 2413 2190 1986 1801 1640 1496 1390 1333 1308 1352 1460 1615 1811 2050 2306 2722 3103 2302 2097 1910 1725 1575 1436 1338 1271 1243 1284 1399 1548 1742 1951 2239 2557 2901 2202 2016 1832 1661 1508 1379 1279 1203 1178 1216 1324 1480 1657 1868 2133 2436 2742 2118 1944 1767 1599 1451 1333 1219 1143 1121 1157 1263 1414 1600 1798 2049 2335 2624 2065 1889 1716 1552 1422 1295 1168 1099 1076 1116 1220 1369 1553 1750 1990 2260 2537 2030 1855 1683 1523 1393 1264 1142 1072 1048 1093 1193 1341 1516 1719 1951 2231 2507 2007 1831 1664 1507 1364 1237 1124 1055 1032 1076 1175 1317 1492 1689 1937 2218 2495 2007 1813 1650 1493 1353 1226 1112 1041 1024 1071 1161 1302 1479 1678 1928 2219 2491 2022 1823 1654 1499 1356 1227 1114 1043 1029 1079 1166 1302 1483 1692 1945 2239 2523 2087 1866 1688 1528 1383 1249 1135 1061 1047 1098 1186 1321 1509 1721 1990 2296 2613 2147 1936 1731 1565 1416 1280 1165 1086 1080 1128 1212 1356 1550 1782 2061 2391 2740 2231 1998 1787 1599 1448 1312 1200 1118 1150 1176 1249 1401 1610 1846 2144 2496 2912 2356 2075 1843 1645 1480 1350 1241 1156 1189 1219 1297 1466 1668 1925 2228 2642 3156 2579 2190 1929 1707 1534 1394 1293 1206 1213 1247 1355 1532 1742 2013 2377 2817 3517 2842 2348 2012 1768 1586 1443 1335 1261 1230 1285 1414 1591 1812 2118 2495 3098 3961]
++            </LSC_SAMPLES_red>
++                <LSC_SAMPLES_greenR index="1" type="double" size="[17 17]">
++               [2519 2201 2000 1830 1681 1558 1452 1407 1410 1438 1535 1696 1885 2103 2369 2777 3411 2328 2100 1929 1758 1628 1498 1406 1361 1353 1388 1481 1628 1818 2008 2330 2558 3123 2197 2019 1852 1694 1562 1443 1357 1311 1291 1329 1429 1564 1738 1935 2153 2507 2861 2102 1944 1783 1629 1507 1392 1310 1254 1229 1270 1369 1504 1673 1850 2088 2358 2681 2016 1868 1716 1570 1446 1341 1254 1193 1170 1204 1302 1443 1596 1771 1990 2248 2541 1941 1806 1654 1515 1397 1298 1198 1133 1116 1148 1245 1382 1544 1713 1910 2151 2426 1897 1755 1614 1475 1369 1263 1152 1091 1073 1111 1203 1339 1501 1666 1858 2084 2349 1869 1727 1585 1448 1344 1235 1127 1067 1046 1089 1182 1314 1471 1639 1830 2061 2311 1846 1708 1565 1435 1317 1209 1111 1051 1031 1073 1164 1291 1447 1614 1816 2049 2313 1843 1689 1554 1422 1308 1197 1099 1038 1024 1070 1151 1279 1436 1605 1809 2051 2309 1862 1694 1553 1424 1308 1198 1098 1037 1026 1075 1152 1275 1436 1613 1827 2072 2330 1912 1734 1582 1446 1329 1214 1116 1052 1041 1089 1168 1288 1456 1638 1860 2117 2413 1968 1791 1614 1475 1355 1238 1138 1069 1067 1112 1187 1313 1485 1682 1915 2194 2512 2033 1843 1658 1498 1373 1263 1164 1093 1127 1150 1214 1347 1531 1733 1980 2274 2668 2144 1903 1705 1533 1400 1293 1199 1124 1159 1185 1252 1407 1583 1800 2048 2407 2881 2338 2008 1781 1589 1448 1334 1247 1172 1183 1213 1311 1471 1651 1884 2195 2577 3235 2575 2153 1862 1643 1495 1376 1284 1224 1197 1247 1365 1525 1717 1987 2314 2841 3664]
++            </LSC_SAMPLES_greenR>
++                <LSC_SAMPLES_greenB index="1" type="double" size="[17 17]">
++               [2525 2214 2013 1836 1684 1560 1450 1405 1409 1437 1540 1699 1890 2120 2385 2820 3423 2346 2115 1938 1766 1630 1501 1405 1363 1351 1388 1482 1634 1830 2021 2349 2583 3159 2216 2029 1862 1700 1569 1445 1358 1310 1290 1330 1429 1568 1743 1951 2170 2536 2885 2115 1958 1792 1638 1511 1394 1310 1255 1230 1269 1374 1510 1682 1864 2109 2385 2709 2033 1881 1725 1580 1450 1345 1256 1193 1170 1206 1305 1449 1608 1783 2010 2271 2575 1958 1816 1666 1522 1403 1299 1200 1135 1114 1151 1247 1390 1553 1727 1931 2175 2450 1908 1769 1623 1483 1375 1266 1154 1092 1074 1112 1207 1344 1511 1681 1877 2108 2378 1881 1739 1595 1456 1350 1238 1130 1068 1048 1091 1185 1321 1481 1655 1845 2088 2343 1863 1720 1575 1443 1323 1214 1113 1052 1032 1076 1169 1300 1457 1628 1837 2073 2340 1857 1702 1560 1430 1311 1201 1100 1039 1024 1070 1154 1284 1447 1618 1827 2080 2329 1875 1702 1563 1430 1314 1201 1100 1037 1025 1075 1154 1280 1446 1627 1843 2095 2360 1930 1743 1586 1454 1333 1217 1116 1052 1039 1089 1171 1293 1465 1649 1880 2140 2439 1976 1799 1623 1477 1359 1240 1138 1068 1067 1113 1187 1317 1494 1696 1931 2219 2539 2046 1848 1663 1502 1375 1263 1164 1091 1126 1149 1216 1352 1541 1744 1996 2300 2692 2153 1912 1709 1535 1400 1294 1197 1122 1157 1183 1252 1408 1588 1813 2065 2434 2921 2345 2016 1784 1593 1451 1333 1244 1170 1180 1211 1310 1473 1656 1894 2207 2600 3267 2588 2155 1864 1649 1496 1373 1285 1221 1194 1243 1363 1524 1724 2000 2332 2874 3690]
++            </LSC_SAMPLES_greenB>
++                <LSC_SAMPLES_blue index="1" type="double" size="[17 17]">
++               [2537 2232 2040 1858 1712 1573 1461 1416 1416 1443 1542 1694 1887 2096 2367 2765 3310 2366 2141 1969 1804 1666 1525 1428 1379 1370 1399 1493 1641 1832 2023 2349 2569 3044 2226 2067 1898 1733 1599 1475 1381 1335 1309 1343 1444 1581 1751 1951 2177 2514 2783 2135 1993 1823 1666 1543 1420 1333 1275 1244 1285 1384 1520 1687 1865 2112 2374 2615 2051 1912 1757 1609 1475 1368 1272 1211 1178 1214 1316 1456 1605 1786 2016 2260 2463 1972 1851 1692 1545 1431 1320 1217 1146 1123 1156 1252 1385 1551 1724 1940 2164 2355 1926 1792 1648 1506 1398 1286 1167 1100 1080 1117 1213 1343 1503 1676 1879 2095 2277 1897 1765 1614 1477 1373 1256 1143 1073 1049 1092 1186 1314 1477 1645 1847 2065 2246 1876 1739 1599 1461 1342 1230 1121 1059 1034 1078 1169 1291 1445 1616 1834 2054 2242 1860 1720 1581 1447 1327 1215 1108 1045 1024 1072 1150 1275 1430 1606 1824 2049 2228 1878 1723 1580 1450 1330 1213 1111 1042 1029 1077 1150 1273 1432 1612 1836 2070 2250 1937 1766 1608 1476 1353 1235 1129 1059 1043 1092 1170 1287 1451 1637 1879 2120 2339 1991 1830 1653 1506 1384 1264 1155 1078 1073 1118 1189 1310 1483 1693 1932 2203 2436 2065 1882 1692 1529 1404 1285 1179 1097 1128 1152 1214 1343 1530 1737 1998 2271 2552 2159 1933 1732 1550 1415 1302 1200 1120 1145 1175 1237 1389 1564 1786 2044 2373 2749 2345 2036 1803 1604 1458 1338 1244 1159 1164 1198 1290 1447 1624 1855 2173 2522 3034 2570 2137 1854 1641 1488 1366 1270 1196 1169 1209 1325 1479 1667 1926 2244 2733 3432]
++            </LSC_SAMPLES_blue>
++            </cell>
++            <cell index="2" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 17]">
++               3840x2160_D50_100
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               3840x2160
++            </resolution>
++                <illumination index="1" type="char" size="[1 3]">
++               D50
++            </illumination>
++                <LSC_sectors index="1" type="double" size="[1 1]">
++               [ 16]
++            </LSC_sectors>
++                <LSC_No index="1" type="double" size="[1 1]">
++               [ 10]
++            </LSC_No>
++                <LSC_Xo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Xo>
++                <LSC_Yo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Yo>
++                <LSC_SECT_SIZE_X index="1" type="double" size="[1 8]">
++               [142 164 189 218 254 286 323 344]
++            </LSC_SECT_SIZE_X>
++                <LSC_SECT_SIZE_Y index="1" type="double" size="[1 8]">
++               [112 120 126 133 140 148 151 150]
++            </LSC_SECT_SIZE_Y>
++                <vignetting index="1" type="double" size="[1 1]">
++               [ 100]
++            </vignetting>
++                <LSC_SAMPLES_red index="1" type="double" size="[17 17]">
++               [2576 2264 2060 1865 1722 1573 1458 1412 1409 1438 1534 1693 1871 2060 2260 2534 2965 2393 2153 1971 1794 1645 1509 1405 1358 1343 1378 1473 1620 1805 1967 2215 2388 2745 2266 2067 1890 1717 1574 1444 1351 1302 1278 1314 1414 1550 1715 1905 2084 2325 2548 2184 1998 1826 1649 1520 1395 1306 1245 1219 1257 1360 1489 1659 1824 2032 2236 2417 2097 1927 1762 1602 1461 1351 1253 1190 1164 1197 1297 1435 1594 1762 1962 2164 2330 2023 1863 1695 1541 1415 1302 1197 1130 1109 1139 1236 1371 1538 1702 1893 2082 2246 1964 1804 1644 1490 1378 1260 1147 1082 1063 1096 1193 1323 1491 1655 1838 2026 2182 1934 1771 1614 1461 1354 1232 1120 1060 1035 1075 1167 1299 1461 1627 1810 2009 2158 1917 1759 1605 1459 1333 1216 1111 1048 1027 1067 1159 1286 1447 1615 1816 2014 2175 1919 1748 1601 1455 1327 1210 1105 1042 1024 1068 1153 1281 1440 1614 1811 2020 2176 1925 1751 1600 1451 1329 1207 1104 1039 1028 1075 1155 1277 1445 1621 1825 2028 2185 1976 1784 1622 1481 1351 1230 1124 1057 1045 1092 1176 1294 1466 1648 1855 2069 2238 2034 1848 1671 1520 1393 1265 1160 1086 1083 1128 1209 1333 1512 1711 1921 2139 2329 2096 1914 1728 1561 1426 1307 1200 1126 1160 1185 1251 1387 1579 1780 2002 2223 2448 2196 1963 1782 1602 1463 1347 1245 1166 1202 1229 1301 1456 1642 1852 2068 2313 2602 2352 2062 1843 1660 1512 1391 1295 1214 1227 1259 1359 1526 1704 1931 2167 2426 2850 2532 2145 1903 1702 1556 1422 1328 1262 1232 1283 1404 1568 1758 1998 2244 2570 3139]
++            </LSC_SAMPLES_red>
++                <LSC_SAMPLES_greenR index="1" type="double" size="[17 17]">
++               [2376 2086 1917 1758 1627 1510 1415 1376 1379 1401 1488 1622 1775 1931 2096 2313 2699 2207 1991 1842 1691 1571 1452 1368 1330 1320 1349 1428 1557 1717 1855 2049 2191 2516 2083 1921 1768 1625 1507 1396 1319 1280 1259 1292 1379 1495 1643 1794 1946 2133 2346 2004 1857 1714 1571 1459 1357 1279 1230 1208 1238 1329 1445 1593 1726 1891 2061 2234 1940 1800 1658 1527 1411 1315 1235 1179 1155 1183 1274 1397 1533 1674 1832 1990 2162 1867 1743 1606 1470 1367 1267 1180 1122 1103 1131 1216 1338 1487 1622 1770 1918 2084 1819 1687 1556 1427 1334 1229 1131 1074 1058 1090 1175 1291 1439 1576 1717 1867 2015 1790 1663 1528 1402 1310 1205 1108 1053 1034 1069 1153 1273 1414 1553 1697 1848 2000 1779 1656 1522 1402 1295 1189 1101 1046 1027 1065 1148 1262 1401 1546 1698 1859 2015 1783 1642 1516 1395 1287 1183 1094 1038 1024 1065 1140 1255 1398 1545 1702 1861 2016 1788 1639 1512 1393 1288 1181 1091 1034 1025 1068 1141 1245 1396 1547 1713 1872 2019 1831 1670 1531 1412 1304 1197 1106 1047 1037 1082 1155 1262 1411 1567 1734 1900 2063 1872 1726 1569 1446 1337 1224 1133 1069 1069 1112 1179 1289 1445 1615 1788 1952 2137 1930 1775 1617 1474 1361 1260 1168 1100 1135 1158 1215 1333 1500 1671 1843 2024 2240 2013 1816 1662 1509 1391 1292 1204 1136 1170 1196 1255 1395 1555 1730 1903 2098 2379 2142 1904 1713 1564 1436 1332 1253 1180 1195 1223 1308 1461 1618 1802 1999 2205 2614 2323 1985 1778 1611 1483 1372 1291 1234 1209 1252 1366 1506 1684 1881 2084 2368 2905]
++            </LSC_SAMPLES_greenR>
++                <LSC_SAMPLES_greenB index="1" type="double" size="[17 17]">
++               [2389 2093 1925 1761 1636 1511 1414 1378 1376 1400 1490 1631 1786 1944 2111 2326 2731 2211 2000 1852 1699 1572 1454 1368 1330 1321 1351 1432 1563 1727 1870 2064 2211 2522 2091 1933 1778 1632 1513 1403 1322 1281 1259 1293 1380 1502 1653 1804 1958 2154 2359 2017 1872 1723 1580 1466 1358 1281 1231 1207 1240 1334 1453 1602 1741 1905 2077 2265 1948 1814 1669 1534 1417 1320 1235 1179 1157 1184 1278 1401 1547 1686 1844 2009 2174 1879 1754 1610 1479 1372 1273 1180 1124 1104 1134 1218 1347 1493 1633 1784 1939 2094 1833 1696 1567 1436 1340 1232 1134 1075 1060 1090 1178 1299 1449 1589 1736 1882 2035 1804 1672 1536 1409 1316 1205 1110 1054 1036 1072 1158 1277 1422 1569 1713 1868 2019 1795 1661 1532 1407 1298 1194 1102 1047 1028 1066 1152 1269 1412 1557 1715 1876 2035 1796 1652 1523 1402 1292 1185 1095 1038 1024 1068 1145 1260 1405 1556 1713 1880 2031 1802 1645 1518 1400 1289 1184 1093 1034 1025 1071 1144 1254 1406 1558 1724 1889 2040 1839 1677 1540 1419 1311 1199 1107 1048 1038 1083 1159 1265 1420 1577 1748 1911 2082 1881 1732 1579 1450 1339 1227 1134 1069 1067 1113 1183 1293 1457 1625 1799 1975 2150 1934 1779 1623 1482 1365 1261 1167 1102 1138 1159 1218 1339 1512 1682 1857 2037 2256 2019 1821 1670 1513 1398 1293 1203 1135 1170 1197 1256 1399 1565 1741 1914 2116 2399 2150 1908 1719 1567 1438 1332 1253 1178 1193 1221 1315 1463 1626 1817 2008 2222 2634 2321 1998 1782 1614 1481 1375 1290 1233 1208 1255 1361 1517 1691 1883 2093 2392 2926]
++            </LSC_SAMPLES_greenB>
++                <LSC_SAMPLES_blue index="1" type="double" size="[17 17]">
++               [2378 2098 1932 1777 1638 1517 1419 1385 1375 1399 1478 1607 1760 1899 2075 2292 2612 2209 2017 1861 1708 1590 1463 1378 1337 1327 1353 1424 1548 1702 1835 2033 2170 2436 2105 1946 1793 1646 1526 1418 1336 1296 1266 1294 1380 1492 1629 1776 1933 2112 2272 2025 1891 1734 1593 1480 1376 1294 1243 1217 1242 1334 1439 1587 1714 1885 2045 2152 1963 1828 1681 1551 1426 1337 1246 1189 1160 1186 1276 1396 1525 1659 1826 1978 2080 1889 1771 1619 1493 1391 1285 1191 1128 1106 1133 1217 1331 1475 1607 1764 1914 2010 1838 1709 1578 1446 1354 1246 1144 1079 1059 1088 1174 1286 1426 1561 1717 1849 1949 1809 1684 1549 1421 1328 1218 1116 1058 1035 1070 1149 1264 1399 1539 1690 1836 1935 1806 1677 1543 1417 1309 1204 1112 1048 1028 1065 1145 1250 1388 1525 1692 1841 1942 1802 1653 1533 1408 1303 1196 1098 1042 1024 1065 1134 1242 1379 1528 1694 1852 1942 1798 1650 1528 1410 1299 1193 1098 1036 1026 1067 1135 1234 1375 1522 1698 1853 1946 1841 1690 1549 1433 1320 1214 1114 1052 1037 1080 1149 1246 1393 1544 1726 1880 1988 1899 1747 1597 1469 1359 1243 1147 1074 1070 1110 1175 1274 1429 1597 1780 1940 2068 1949 1804 1643 1506 1388 1279 1179 1106 1133 1156 1208 1317 1483 1655 1834 2008 2151 2038 1833 1685 1522 1406 1303 1208 1130 1160 1185 1240 1373 1535 1702 1884 2059 2252 2155 1918 1727 1570 1440 1331 1250 1167 1178 1205 1284 1432 1580 1757 1957 2140 2454 2312 1986 1778 1602 1477 1365 1282 1209 1183 1218 1327 1467 1625 1814 2014 2272 2700]
++            </LSC_SAMPLES_blue>
++            </cell>
++            <cell index="3" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 17]">
++               3840x2160_D65_100
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               3840x2160
++            </resolution>
++                <illumination index="1" type="char" size="[1 3]">
++               D65
++            </illumination>
++                <LSC_sectors index="1" type="double" size="[1 1]">
++               [ 16]
++            </LSC_sectors>
++                <LSC_No index="1" type="double" size="[1 1]">
++               [ 10]
++            </LSC_No>
++                <LSC_Xo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Xo>
++                <LSC_Yo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Yo>
++                <LSC_SECT_SIZE_X index="1" type="double" size="[1 8]">
++               [136 163 188 217 251 290 325 350]
++            </LSC_SECT_SIZE_X>
++                <LSC_SECT_SIZE_Y index="1" type="double" size="[1 8]">
++               [111 120 125 135 142 145 150 152]
++            </LSC_SECT_SIZE_Y>
++                <vignetting index="1" type="double" size="[1 1]">
++               [ 100]
++            </vignetting>
++                <LSC_SAMPLES_red index="1" type="double" size="[17 17]">
++               [2646 2307 2084 1879 1709 1542 1410 1345 1321 1335 1403 1537 1675 1836 2023 2298 2719 2479 2220 2020 1822 1664 1497 1375 1306 1276 1291 1364 1487 1640 1778 2006 2175 2531 2372 2152 1949 1760 1596 1445 1327 1259 1216 1240 1318 1430 1571 1728 1900 2147 2356 2295 2091 1889 1703 1546 1403 1286 1206 1166 1189 1271 1383 1531 1670 1859 2063 2249 2216 2038 1843 1658 1498 1365 1242 1161 1118 1140 1223 1342 1476 1625 1811 2006 2177 2167 1993 1799 1618 1471 1335 1201 1117 1077 1099 1183 1301 1445 1592 1769 1963 2129 2136 1959 1772 1589 1455 1307 1166 1085 1047 1072 1153 1275 1418 1570 1747 1935 2103 2121 1937 1752 1570 1436 1287 1148 1068 1030 1057 1138 1259 1402 1555 1730 1933 2092 2118 1934 1751 1576 1425 1277 1146 1061 1024 1052 1135 1252 1391 1550 1738 1946 2120 2151 1954 1768 1589 1437 1287 1155 1068 1034 1066 1139 1259 1407 1566 1758 1980 2155 2194 1985 1801 1620 1465 1308 1171 1083 1053 1089 1160 1275 1430 1599 1802 2025 2201 2282 2048 1851 1664 1506 1347 1206 1115 1081 1116 1190 1308 1464 1642 1850 2084 2281 2362 2142 1917 1722 1561 1391 1249 1150 1124 1157 1227 1349 1516 1708 1930 2181 2384 2480 2235 2005 1786 1618 1456 1306 1200 1213 1222 1280 1413 1591 1790 2024 2277 2539 2636 2342 2083 1862 1681 1519 1372 1259 1270 1284 1345 1497 1668 1881 2120 2407 2741 2902 2485 2207 1950 1762 1592 1448 1330 1315 1330 1421 1584 1759 1985 2255 2560 3032 3166 2650 2284 2015 1821 1642 1499 1384 1330 1364 1476 1633 1817 2060 2328 2742 3326]
++            </LSC_SAMPLES_red>
++                <LSC_SAMPLES_greenR index="1" type="double" size="[17 17]">
++               [2416 2119 1927 1755 1613 1469 1364 1306 1290 1298 1360 1470 1598 1729 1881 2112 2482 2255 2044 1875 1706 1574 1433 1331 1275 1250 1260 1321 1429 1562 1676 1867 2009 2330 2156 1980 1813 1653 1517 1390 1292 1233 1194 1216 1284 1381 1505 1631 1777 1975 2190 2086 1928 1759 1606 1475 1354 1257 1187 1150 1171 1240 1342 1467 1580 1736 1908 2091 2029 1883 1719 1570 1436 1321 1218 1146 1107 1125 1201 1307 1422 1542 1692 1856 2038 1986 1846 1685 1538 1409 1295 1179 1106 1070 1089 1162 1273 1397 1519 1663 1817 1990 1965 1819 1664 1514 1398 1269 1147 1075 1042 1066 1138 1248 1374 1500 1639 1790 1965 1950 1800 1646 1498 1382 1251 1131 1059 1025 1051 1124 1235 1358 1490 1626 1790 1955 1953 1802 1646 1506 1372 1241 1130 1055 1024 1049 1123 1228 1350 1487 1636 1804 1982 1979 1815 1662 1517 1383 1252 1136 1061 1032 1062 1128 1236 1368 1502 1657 1839 2005 2030 1842 1690 1541 1408 1270 1155 1075 1048 1084 1145 1249 1386 1527 1696 1876 2050 2090 1901 1729 1583 1446 1302 1183 1099 1073 1105 1171 1271 1413 1561 1738 1928 2127 2163 1976 1784 1628 1486 1342 1218 1128 1108 1138 1197 1305 1451 1618 1800 1999 2204 2261 2052 1857 1675 1533 1390 1264 1170 1185 1194 1243 1357 1517 1682 1875 2087 2338 2399 2152 1928 1739 1586 1453 1323 1222 1237 1245 1299 1436 1585 1768 1953 2198 2526 2634 2280 2035 1830 1658 1520 1394 1290 1279 1291 1375 1516 1670 1863 2087 2347 2806 2882 2442 2135 1902 1734 1578 1456 1359 1308 1336 1439 1579 1751 1963 2192 2544 3132]
++            </LSC_SAMPLES_greenR>
++                <LSC_SAMPLES_greenB index="1" type="double" size="[17 17]">
++               [2420 2120 1934 1758 1615 1475 1365 1309 1290 1300 1360 1479 1602 1738 1898 2128 2500 2265 2052 1877 1710 1579 1435 1332 1275 1250 1264 1324 1435 1569 1691 1874 2021 2349 2159 1990 1817 1659 1523 1393 1293 1234 1195 1217 1286 1386 1510 1641 1784 1992 2199 2095 1933 1767 1612 1478 1355 1259 1189 1150 1173 1244 1346 1473 1592 1748 1921 2110 2042 1891 1726 1575 1441 1324 1220 1146 1109 1126 1203 1312 1430 1551 1706 1869 2051 2001 1854 1692 1542 1416 1297 1181 1107 1073 1091 1167 1276 1405 1527 1673 1831 2007 1977 1824 1672 1516 1401 1273 1147 1076 1044 1067 1143 1252 1383 1508 1650 1803 1976 1960 1810 1651 1504 1388 1252 1134 1062 1026 1053 1127 1239 1366 1498 1636 1806 1969 1959 1807 1655 1509 1377 1246 1130 1057 1024 1052 1125 1235 1362 1495 1648 1814 1999 1992 1821 1668 1523 1388 1254 1140 1063 1033 1064 1131 1241 1375 1512 1670 1855 2033 2034 1851 1696 1547 1412 1275 1154 1076 1049 1085 1146 1255 1394 1535 1706 1890 2067 2101 1905 1735 1586 1449 1303 1184 1101 1073 1105 1172 1276 1419 1572 1748 1943 2141 2175 1980 1791 1631 1489 1344 1217 1129 1108 1140 1202 1308 1460 1625 1811 2015 2220 2266 2058 1862 1680 1535 1392 1267 1170 1187 1195 1245 1362 1525 1695 1886 2103 2359 2400 2156 1933 1741 1589 1451 1323 1223 1237 1247 1301 1439 1592 1774 1965 2213 2544 2633 2284 2040 1829 1664 1520 1396 1288 1277 1292 1375 1519 1680 1873 2099 2363 2825 2889 2442 2134 1911 1731 1579 1451 1358 1307 1340 1439 1584 1752 1970 2196 2560 3156]
++            </LSC_SAMPLES_greenB>
++                <LSC_SAMPLES_blue index="1" type="double" size="[17 17]">
++               [2406 2117 1936 1763 1616 1481 1368 1314 1294 1297 1358 1464 1587 1708 1876 2094 2431 2262 2056 1884 1720 1590 1443 1340 1285 1257 1263 1324 1423 1554 1666 1860 1999 2272 2156 2001 1825 1668 1532 1404 1306 1246 1204 1223 1285 1380 1501 1620 1774 1966 2125 2092 1949 1772 1616 1490 1369 1268 1199 1156 1173 1248 1340 1467 1570 1736 1904 2037 2044 1899 1732 1585 1448 1337 1229 1158 1112 1130 1201 1307 1418 1537 1697 1851 1980 2001 1864 1696 1553 1433 1307 1189 1114 1076 1093 1165 1270 1392 1513 1664 1822 1931 1977 1831 1681 1529 1413 1283 1155 1082 1045 1068 1140 1245 1368 1492 1642 1788 1909 1967 1812 1661 1510 1398 1262 1140 1063 1028 1052 1125 1230 1351 1478 1631 1785 1901 1963 1812 1656 1517 1382 1253 1136 1059 1024 1051 1122 1225 1341 1476 1633 1801 1925 1985 1820 1675 1529 1395 1262 1142 1064 1034 1062 1126 1228 1356 1491 1657 1833 1952 2032 1851 1699 1555 1420 1281 1162 1079 1049 1084 1141 1239 1372 1512 1694 1873 1990 2092 1911 1745 1594 1455 1316 1193 1105 1073 1104 1169 1263 1398 1549 1736 1922 2074 2180 1994 1805 1650 1506 1361 1230 1135 1109 1141 1198 1296 1440 1608 1805 2003 2148 2274 2073 1877 1702 1557 1409 1278 1175 1186 1194 1243 1348 1508 1678 1874 2083 2263 2409 2164 1947 1752 1596 1465 1327 1220 1228 1240 1289 1422 1569 1751 1951 2170 2428 2634 2284 2035 1832 1664 1520 1394 1279 1263 1281 1356 1493 1641 1829 2060 2292 2655 2873 2425 2118 1896 1718 1571 1442 1339 1285 1306 1408 1545 1707 1911 2138 2465 2961]
++            </LSC_SAMPLES_blue>
++            </cell>
++            <cell index="4" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 17]">
++               3840x2160_F11_100
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               3840x2160
++            </resolution>
++                <illumination index="1" type="char" size="[1 3]">
++               F11
++            </illumination>
++                <LSC_sectors index="1" type="double" size="[1 1]">
++               [ 16]
++            </LSC_sectors>
++                <LSC_No index="1" type="double" size="[1 1]">
++               [ 10]
++            </LSC_No>
++                <LSC_Xo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Xo>
++                <LSC_Yo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Yo>
++                <LSC_SECT_SIZE_X index="1" type="double" size="[1 8]">
++               [142 169 192 221 251 288 320 337]
++            </LSC_SECT_SIZE_X>
++                <LSC_SECT_SIZE_Y index="1" type="double" size="[1 8]">
++               [114 121 126 134 140 147 149 149]
++            </LSC_SECT_SIZE_Y>
++                <vignetting index="1" type="double" size="[1 1]">
++               [ 100]
++            </vignetting>
++                <LSC_SAMPLES_red index="1" type="double" size="[17 17]">
++               [2432 2123 1942 1777 1652 1525 1440 1397 1398 1433 1535 1686 1855 2033 2242 2556 3054 2255 2026 1856 1713 1578 1464 1380 1334 1327 1366 1468 1610 1780 1940 2187 2377 2802 2125 1945 1783 1645 1513 1404 1320 1271 1257 1297 1398 1537 1692 1869 2045 2318 2563 2037 1873 1716 1577 1456 1352 1265 1213 1200 1238 1338 1474 1629 1784 1985 2197 2429 1963 1811 1662 1524 1405 1303 1215 1165 1149 1184 1277 1412 1564 1718 1913 2116 2318 1899 1757 1610 1479 1367 1261 1167 1118 1105 1137 1227 1355 1510 1663 1850 2043 2228 1854 1710 1568 1438 1336 1222 1125 1076 1065 1102 1189 1313 1465 1616 1791 1976 2166 1822 1676 1535 1409 1308 1194 1103 1054 1038 1077 1164 1285 1428 1581 1751 1944 2111 1800 1657 1520 1401 1284 1178 1093 1041 1024 1064 1151 1266 1406 1554 1732 1930 2106 1801 1650 1514 1396 1280 1175 1087 1035 1025 1065 1145 1260 1397 1543 1722 1922 2093 1816 1651 1517 1398 1285 1182 1094 1036 1030 1076 1149 1259 1398 1543 1727 1921 2096 1859 1680 1543 1421 1308 1200 1111 1051 1045 1090 1167 1270 1408 1563 1737 1938 2124 1898 1728 1572 1448 1335 1230 1139 1076 1071 1116 1186 1295 1430 1594 1777 1974 2174 1955 1781 1618 1482 1364 1263 1174 1112 1141 1161 1223 1329 1473 1639 1816 2031 2247 2048 1829 1665 1514 1394 1299 1217 1150 1181 1206 1261 1383 1515 1682 1864 2081 2360 2182 1918 1715 1566 1438 1333 1262 1197 1207 1230 1309 1424 1565 1728 1929 2157 2534 2359 2000 1778 1597 1477 1369 1294 1243 1217 1256 1341 1459 1596 1774 1970 2254 2772]
++            </LSC_SAMPLES_red>
++                <LSC_SAMPLES_greenR index="1" type="double" size="[17 17]">
++               [2331 2048 1875 1730 1606 1497 1418 1382 1383 1418 1510 1654 1817 1980 2157 2438 2892 2162 1956 1808 1670 1550 1445 1365 1321 1319 1354 1451 1586 1751 1896 2114 2282 2677 2037 1882 1733 1608 1488 1390 1309 1262 1249 1291 1387 1520 1663 1821 1987 2218 2469 1958 1812 1672 1542 1435 1337 1255 1207 1193 1232 1323 1457 1605 1742 1916 2112 2337 1884 1754 1617 1494 1385 1290 1206 1159 1145 1177 1267 1397 1539 1679 1847 2029 2231 1825 1706 1569 1449 1348 1248 1158 1113 1103 1134 1216 1342 1491 1626 1787 1950 2144 1778 1662 1531 1409 1319 1210 1120 1073 1063 1098 1181 1300 1444 1581 1732 1891 2080 1755 1628 1498 1381 1291 1182 1097 1050 1036 1075 1157 1273 1413 1547 1692 1858 2030 1734 1609 1484 1376 1268 1168 1088 1039 1024 1064 1145 1260 1389 1523 1673 1843 2023 1739 1599 1480 1371 1265 1166 1084 1034 1026 1065 1139 1250 1383 1517 1668 1841 2013 1753 1606 1480 1374 1271 1173 1088 1037 1031 1074 1145 1249 1382 1515 1671 1838 2009 1787 1626 1503 1391 1288 1188 1104 1048 1041 1085 1157 1256 1387 1527 1681 1849 2039 1821 1673 1527 1413 1313 1212 1126 1066 1064 1106 1173 1273 1400 1549 1706 1883 2072 1872 1713 1566 1436 1336 1240 1157 1097 1126 1147 1201 1301 1438 1585 1740 1916 2138 1955 1757 1605 1468 1360 1273 1195 1133 1163 1185 1238 1351 1473 1626 1778 1972 2252 2091 1844 1657 1518 1405 1310 1245 1182 1190 1215 1283 1400 1524 1677 1843 2047 2436 2268 1924 1725 1554 1449 1346 1275 1228 1206 1237 1322 1434 1563 1725 1903 2162 2671]
++            </LSC_SAMPLES_greenR>
++                <LSC_SAMPLES_greenB index="1" type="double" size="[17 17]">
++               [2345 2052 1882 1735 1609 1496 1417 1378 1379 1415 1512 1656 1821 1986 2175 2452 2921 2166 1966 1813 1676 1548 1443 1363 1320 1316 1353 1448 1591 1755 1903 2130 2304 2703 2050 1889 1743 1611 1489 1388 1308 1259 1247 1289 1388 1520 1670 1831 1994 2237 2490 1971 1821 1680 1545 1438 1339 1255 1205 1192 1232 1324 1460 1611 1755 1932 2131 2358 1899 1764 1627 1500 1387 1291 1205 1158 1143 1177 1268 1402 1547 1686 1861 2049 2247 1838 1716 1575 1453 1352 1248 1159 1112 1102 1133 1219 1346 1496 1638 1801 1973 2165 1796 1672 1538 1414 1321 1211 1120 1073 1063 1099 1185 1303 1454 1590 1747 1908 2091 1763 1639 1507 1386 1298 1183 1097 1051 1037 1076 1160 1279 1418 1559 1703 1877 2057 1746 1621 1491 1379 1272 1168 1087 1040 1024 1063 1148 1262 1395 1533 1689 1863 2039 1746 1607 1488 1376 1269 1166 1085 1034 1025 1066 1141 1255 1389 1529 1681 1854 2035 1764 1610 1487 1377 1273 1173 1088 1035 1030 1073 1147 1252 1388 1522 1685 1857 2031 1799 1635 1506 1394 1291 1188 1103 1048 1038 1085 1156 1260 1391 1536 1691 1869 2050 1827 1677 1532 1416 1314 1211 1124 1064 1061 1105 1173 1276 1405 1558 1719 1896 2092 1879 1719 1570 1440 1334 1238 1156 1093 1125 1143 1202 1304 1440 1593 1750 1936 2152 1960 1761 1609 1468 1364 1272 1192 1132 1160 1182 1238 1351 1480 1633 1789 1986 2271 2096 1848 1657 1517 1403 1308 1241 1176 1186 1211 1284 1400 1526 1680 1854 2061 2457 2267 1930 1721 1559 1446 1343 1272 1224 1198 1237 1318 1435 1565 1727 1904 2185 2680]
++            </LSC_SAMPLES_greenB>
++                <LSC_SAMPLES_blue index="1" type="double" size="[17 17]">
++               [2352 2073 1916 1753 1625 1513 1423 1384 1383 1415 1506 1642 1799 1957 2141 2424 2836 2175 1997 1840 1709 1574 1464 1378 1332 1324 1361 1451 1588 1748 1887 2113 2280 2604 2072 1921 1769 1639 1517 1416 1323 1278 1258 1298 1390 1527 1664 1818 1988 2218 2398 1987 1855 1710 1570 1460 1359 1271 1221 1202 1233 1332 1456 1608 1742 1925 2113 2263 1920 1791 1651 1520 1414 1312 1220 1169 1152 1183 1270 1395 1540 1672 1857 2027 2155 1861 1739 1596 1473 1377 1263 1169 1121 1108 1136 1218 1337 1486 1623 1795 1953 2070 1808 1695 1562 1436 1345 1224 1131 1080 1065 1098 1183 1296 1442 1580 1738 1894 2003 1776 1663 1523 1410 1312 1198 1108 1057 1039 1077 1157 1270 1402 1542 1698 1847 1966 1766 1636 1511 1395 1287 1181 1095 1044 1024 1065 1143 1253 1377 1511 1678 1838 1955 1748 1627 1503 1391 1281 1176 1092 1036 1025 1064 1135 1242 1369 1505 1662 1831 1936 1770 1624 1505 1394 1285 1186 1094 1040 1031 1071 1139 1239 1368 1498 1671 1835 1940 1799 1659 1529 1410 1311 1201 1116 1050 1041 1084 1152 1248 1369 1508 1684 1840 1963 1852 1701 1555 1441 1335 1233 1139 1070 1064 1105 1170 1261 1383 1542 1711 1881 1998 1894 1751 1597 1461 1360 1258 1169 1101 1122 1146 1196 1290 1421 1573 1738 1907 2054 1970 1781 1632 1483 1372 1282 1197 1123 1148 1174 1222 1326 1452 1603 1764 1936 2135 2092 1863 1670 1526 1411 1313 1241 1166 1169 1192 1260 1370 1491 1638 1814 1993 2284 2258 1915 1714 1552 1435 1332 1260 1197 1174 1200 1278 1389 1512 1669 1832 2075 2483]
++            </LSC_SAMPLES_blue>
++            </cell>
++            <cell index="5" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 16]">
++               3840x2160_F2_100
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               3840x2160
++            </resolution>
++                <illumination index="1" type="char" size="[1 2]">
++               F2
++            </illumination>
++                <LSC_sectors index="1" type="double" size="[1 1]">
++               [ 16]
++            </LSC_sectors>
++                <LSC_No index="1" type="double" size="[1 1]">
++               [ 10]
++            </LSC_No>
++                <LSC_Xo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Xo>
++                <LSC_Yo index="1" type="double" size="[1 1]">
++               [ 15]
++            </LSC_Yo>
++                <LSC_SECT_SIZE_X index="1" type="double" size="[1 8]">
++               [143 168 194 220 254 286 318 337]
++            </LSC_SECT_SIZE_X>
++                <LSC_SECT_SIZE_Y index="1" type="double" size="[1 8]">
++               [113 120 127 136 141 144 149 150]
++            </LSC_SECT_SIZE_Y>
++                <vignetting index="1" type="double" size="[1 1]">
++               [ 100]
++            </vignetting>
++                <LSC_SAMPLES_red index="1" type="double" size="[17 17]">
++               [2395 2118 1944 1788 1666 1539 1442 1402 1405 1427 1516 1647 1805 1968 2155 2433 2895 2249 2032 1875 1721 1598 1482 1393 1355 1342 1374 1457 1586 1747 1891 2122 2297 2672 2130 1957 1800 1656 1531 1422 1338 1295 1279 1308 1403 1517 1668 1826 1997 2244 2475 2044 1890 1739 1590 1476 1368 1290 1239 1214 1250 1340 1461 1607 1752 1940 2146 2353 1974 1832 1680 1542 1423 1324 1237 1181 1159 1187 1282 1404 1547 1693 1875 2073 2255 1919 1777 1633 1493 1386 1284 1189 1127 1109 1140 1226 1352 1501 1651 1823 2012 2188 1878 1730 1591 1455 1358 1246 1144 1086 1068 1101 1191 1310 1460 1610 1780 1959 2135 1843 1698 1557 1424 1328 1215 1116 1058 1039 1075 1160 1281 1428 1577 1744 1939 2104 1820 1682 1542 1411 1302 1195 1100 1045 1025 1063 1147 1261 1405 1557 1739 1931 2104 1829 1672 1537 1406 1299 1190 1095 1038 1024 1065 1140 1257 1402 1556 1736 1935 2110 1846 1681 1540 1416 1302 1193 1097 1038 1029 1074 1148 1258 1407 1562 1756 1955 2126 1883 1709 1562 1432 1319 1209 1113 1052 1041 1087 1162 1269 1424 1582 1774 1980 2170 1929 1754 1591 1459 1349 1230 1137 1073 1068 1112 1182 1295 1452 1626 1818 2033 2236 1982 1809 1635 1492 1372 1267 1171 1106 1141 1161 1219 1337 1504 1680 1879 2099 2346 2085 1857 1687 1529 1407 1306 1214 1146 1179 1203 1265 1404 1560 1741 1941 2190 2490 2233 1950 1744 1579 1454 1345 1261 1190 1204 1233 1321 1464 1619 1807 2030 2293 2728 2408 2039 1797 1611 1488 1377 1295 1236 1209 1257 1360 1504 1662 1856 2089 2427 2990]
++            </LSC_SAMPLES_red>
++                <LSC_SAMPLES_greenR index="1" type="double" size="[17 17]">
++               [2265 2015 1856 1718 1604 1499 1412 1382 1384 1405 1488 1606 1755 1890 2064 2304 2719 2120 1934 1799 1661 1555 1445 1372 1335 1330 1358 1431 1552 1700 1833 2022 2176 2531 2016 1868 1729 1597 1491 1393 1319 1284 1267 1296 1382 1488 1625 1763 1916 2125 2367 1935 1801 1668 1540 1440 1344 1274 1229 1207 1239 1323 1434 1572 1697 1861 2038 2241 1870 1748 1619 1496 1390 1303 1227 1174 1155 1181 1269 1386 1513 1640 1798 1969 2160 1821 1705 1571 1452 1357 1264 1178 1123 1108 1135 1216 1336 1474 1602 1747 1910 2084 1778 1661 1536 1415 1327 1227 1136 1082 1066 1099 1181 1294 1434 1565 1711 1859 2039 1752 1630 1503 1386 1301 1198 1107 1055 1038 1074 1154 1267 1404 1536 1675 1838 2005 1737 1611 1490 1375 1276 1178 1091 1043 1027 1061 1142 1252 1382 1520 1670 1835 2010 1737 1607 1487 1376 1271 1176 1089 1036 1024 1065 1137 1243 1383 1518 1673 1843 2015 1760 1609 1487 1376 1277 1177 1091 1036 1030 1073 1141 1244 1386 1526 1685 1856 2028 1789 1634 1504 1392 1290 1188 1103 1045 1039 1080 1152 1250 1392 1540 1705 1876 2067 1827 1671 1528 1412 1312 1206 1121 1061 1061 1101 1168 1271 1417 1570 1737 1921 2116 1873 1719 1564 1435 1332 1236 1150 1088 1124 1144 1199 1305 1460 1617 1783 1975 2216 1960 1762 1614 1465 1361 1272 1189 1124 1159 1184 1237 1369 1512 1671 1838 2056 2360 2102 1848 1664 1520 1406 1311 1237 1171 1187 1210 1293 1430 1571 1736 1929 2160 2589 2287 1934 1724 1553 1449 1346 1273 1218 1199 1238 1341 1476 1619 1802 1999 2312 2866]
++            </LSC_SAMPLES_greenR>
++                <LSC_SAMPLES_greenB index="1" type="double" size="[17 17]">
++               [2280 2016 1869 1717 1606 1499 1413 1376 1381 1405 1487 1611 1759 1906 2078 2316 2741 2132 1944 1801 1663 1555 1444 1367 1335 1326 1355 1432 1553 1706 1839 2036 2194 2545 2018 1874 1733 1601 1491 1389 1319 1281 1263 1296 1380 1492 1630 1775 1926 2143 2374 1942 1814 1670 1545 1441 1344 1272 1226 1206 1236 1328 1437 1577 1705 1872 2054 2258 1881 1759 1622 1500 1390 1303 1226 1173 1152 1181 1268 1389 1520 1650 1813 1988 2174 1834 1712 1577 1455 1360 1263 1179 1123 1107 1136 1218 1338 1481 1611 1766 1926 2106 1789 1668 1541 1420 1330 1228 1134 1083 1067 1099 1182 1300 1441 1576 1716 1878 2054 1766 1635 1510 1390 1304 1196 1108 1054 1037 1074 1157 1271 1410 1546 1694 1855 2023 1743 1620 1497 1378 1279 1180 1092 1043 1025 1063 1143 1255 1390 1528 1684 1851 2030 1750 1613 1493 1375 1276 1174 1088 1035 1024 1063 1138 1248 1389 1531 1685 1862 2031 1762 1614 1493 1380 1277 1176 1091 1035 1026 1072 1142 1247 1391 1534 1701 1877 2040 1799 1638 1509 1393 1294 1186 1101 1045 1037 1080 1153 1254 1401 1549 1711 1890 2086 1828 1681 1531 1413 1312 1205 1119 1059 1058 1099 1168 1272 1422 1579 1750 1937 2136 1879 1723 1568 1438 1332 1233 1148 1086 1122 1144 1198 1308 1465 1624 1799 1986 2231 1967 1766 1612 1468 1361 1269 1185 1123 1157 1180 1236 1370 1516 1678 1850 2071 2379 2107 1852 1663 1516 1404 1308 1232 1166 1182 1207 1293 1432 1574 1746 1939 2173 2623 2281 1937 1722 1558 1443 1344 1270 1213 1191 1237 1339 1475 1625 1807 2010 2328 2871]
++            </LSC_SAMPLES_greenB>
++                <LSC_SAMPLES_blue index="1" type="double" size="[17 17]">
++               [2272 2025 1881 1737 1621 1512 1415 1383 1388 1406 1485 1603 1746 1880 2048 2282 2648 2143 1953 1818 1684 1572 1458 1382 1350 1335 1362 1435 1546 1699 1820 2026 2178 2465 2024 1886 1756 1618 1517 1410 1333 1295 1270 1301 1383 1491 1622 1757 1919 2123 2281 1956 1834 1688 1564 1457 1362 1290 1242 1217 1243 1331 1431 1578 1689 1860 2040 2172 1890 1778 1642 1520 1414 1321 1239 1187 1161 1184 1271 1388 1510 1642 1803 1970 2089 1847 1729 1591 1475 1381 1280 1192 1131 1112 1139 1221 1334 1470 1601 1755 1915 2027 1798 1681 1554 1434 1350 1241 1145 1088 1069 1098 1182 1288 1428 1562 1714 1856 1974 1766 1651 1520 1404 1317 1209 1116 1058 1038 1075 1153 1263 1396 1527 1678 1838 1937 1752 1631 1509 1391 1292 1191 1100 1047 1024 1065 1140 1242 1376 1510 1668 1831 1947 1754 1624 1506 1389 1286 1187 1095 1039 1025 1063 1134 1240 1367 1511 1672 1840 1950 1759 1627 1507 1396 1287 1186 1098 1039 1029 1071 1136 1234 1370 1514 1683 1860 1958 1806 1650 1522 1407 1308 1202 1109 1050 1036 1080 1148 1243 1378 1527 1703 1874 2010 1844 1698 1554 1437 1334 1221 1135 1062 1062 1098 1166 1257 1403 1562 1745 1921 2055 1896 1747 1596 1457 1358 1251 1161 1092 1120 1143 1196 1293 1454 1611 1789 1968 2141 1978 1786 1632 1484 1374 1284 1190 1119 1149 1172 1223 1348 1494 1655 1831 2032 2260 2114 1867 1668 1530 1405 1314 1232 1153 1168 1191 1266 1405 1546 1706 1899 2110 2439 2255 1925 1716 1550 1437 1333 1254 1190 1166 1204 1303 1436 1569 1744 1946 2221 2696]
++            </LSC_SAMPLES_blue>
++            </cell>
++        </LSC>
++        <CC index="1" type="cell" size="[1 5]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 5]">
++               A_100
++            </name>
++                <saturation index="1" type="double" size="[1 1]">
++               [ 100]
++            </saturation>
++                <ccMatrix index="1" type="double" size="[3 3]">
++               [2.15866 -0.559915 -0.587231 -0.656429 1.95291 -0.22336 -0.00644632 -1.70737 2.7982]
++            </ccMatrix>
++                <ccOffsets index="1" type="double" size="[1 3]">
++               [-47.1126 -52.5282 -75.4304]
++            </ccOffsets>
++                <wb index="1" type="double" size="[1 4]">
++               [1 1.038 1.038 2.904]
++            </wb>
++            </cell>
++            <cell index="2" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 7]">
++               D50_100
++            </name>
++                <saturation index="1" type="double" size="[1 1]">
++               [ 100]
++            </saturation>
++                <ccMatrix index="1" type="double" size="[3 3]">
++               [1.97105 -0.777191 -0.181546 -0.531579 1.99196 -0.40044 0.00211177 -0.704922 1.7992]
++            </ccMatrix>
++                <ccOffsets index="1" type="double" size="[1 3]">
++               [-50.3811 -60.3834 -71.3632]
++            </ccOffsets>
++                <wb index="1" type="double" size="[1 4]">
++               [1.33596 1 1 1.7659]
++            </wb>
++            </cell>
++            <cell index="3" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 7]">
++               D65_100
++            </name>
++                <saturation index="1" type="double" size="[1 1]">
++               [ 100]
++            </saturation>
++                <ccMatrix index="1" type="double" size="[3 3]">
++               [2.01471 -0.85562 -0.150383 -0.44086 1.94253 -0.46879 0.0433163 -0.775631 1.7816]
++            </ccMatrix>
++                <ccOffsets index="1" type="double" size="[1 3]">
++               [-35.6473 -42.1938 -49.4873]
++            </ccOffsets>
++                <wb index="1" type="double" size="[1 4]">
++               [1.49668 1 1 1.5537]
++            </wb>
++            </cell>
++            <cell index="4" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 7]">
++               F11_100
++            </name>
++                <saturation index="1" type="double" size="[1 1]">
++               [ 100]
++            </saturation>
++                <ccMatrix index="1" type="double" size="[3 3]">
++               [2.12146 -0.886258 -0.219944 -0.634467 1.96522 -0.269439 0.00651423 -0.858447 1.9184]
++            </ccMatrix>
++                <ccOffsets index="1" type="double" size="[1 3]">
++               [-62.4342 -77.0222 -92.4364]
++            </ccOffsets>
++                <wb index="1" type="double" size="[1 4]">
++               [1.17746 1 1 2.2688]
++            </wb>
++            </cell>
++            <cell index="5" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 6]">
++               F2_100
++            </name>
++                <saturation index="1" type="double" size="[1 1]">
++               [ 100]
++            </saturation>
++                <ccMatrix index="1" type="double" size="[3 3]">
++               [2.55704 -1.309 -0.235903 -0.565836 1.83196 -0.209442 -0.0132129 -0.757513 1.8478]
++            </ccMatrix>
++                <ccOffsets index="1" type="double" size="[1 3]">
++               [-49.642 -63.6526 -82.5424]
++            </ccOffsets>
++                <wb index="1" type="double" size="[1 4]">
++               [1.3649 1 1 2.3086]
++            </wb>
++            </cell>
++        </CC>
++        <AF index="1" type="struct" size="[1 1]">
++            <tbd index="1" type="double" size="[1 1]">
++            [ -1]
++         </tbd>
++        </AF>
++        <AEC index="1" type="struct" size="[1 1]">
++            <SetPoint index="1" type="double" size="[1 1]">
++            [ 80]
++         </SetPoint>
++            <ClmTolerance index="1" type="double" size="[1 1]">
++            [ 20]
++         </ClmTolerance>
++            <DampOver index="1" type="double" size="[1 1]">
++            [ 0.2]
++         </DampOver>
++            <DampUnder index="1" type="double" size="[1 1]">
++            [ 0.3]
++         </DampUnder>
++            <DampOverVideo index="1" type="double" size="[1 1]">
++            [ 0.7]
++         </DampOverVideo>
++            <DampUnderVideo index="1" type="double" size="[1 1]">
++            [ 0.9]
++         </DampUnderVideo>
++            <ECM index="1" type="cell" size="[1 3]">
++                <cell index="1" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 16]">
++                  3840x2160_FPS_15
++               </name>
++                    <PrioritySchemes index="1" type="cell" size="[1 3]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 4]">
++                        fast
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 2]
++                     </SlopeA0>
++                        </cell>
++                        <cell index="2" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 6]">
++                        normal
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </SlopeA0>
++                        </cell>
++                        <cell index="3" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 4]">
++                        slow
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 2]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </SlopeA0>
++                        </cell>
++                    </PrioritySchemes>
++                </cell>
++                <cell index="2" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 16]">
++                  3840x2160_FPS_10
++               </name>
++                    <PrioritySchemes index="1" type="cell" size="[1 3]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 4]">
++                        fast
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 2]
++                     </SlopeA0>
++                        </cell>
++                        <cell index="2" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 6]">
++                        normal
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </SlopeA0>
++                        </cell>
++                        <cell index="3" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 4]">
++                        slow
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 2]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </SlopeA0>
++                        </cell>
++                    </PrioritySchemes>
++                </cell>
++                <cell index="3" type="struct" size="[1 1]">
++                    <name index="1" type="char" size="[1 16]">
++                  3840x2160_FPS_05
++               </name>
++                    <PrioritySchemes index="1" type="cell" size="[1 3]">
++                        <cell index="1" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 4]">
++                        fast
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 1]
++                     </SlopeA0>
++                        </cell>
++                        <cell index="2" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 6]">
++                        normal
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 2]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 0.9]
++                     </SlopeA0>
++                        </cell>
++                        <cell index="3" type="struct" size="[1 1]">
++                            <name index="1" type="char" size="[1 4]">
++                        slow
++                     </name>
++                            <OffsetT0Fac index="1" type="double" size="[1 1]">
++                        [ 4]
++                     </OffsetT0Fac>
++                            <SlopeA0 index="1" type="double" size="[1 1]">
++                        [ 0.9]
++                     </SlopeA0>
++                        </cell>
++                    </PrioritySchemes>
++                </cell>
++            </ECM>
++            <aFpsMaxGain index="1" type="double" size="[1 1]">
++            [ 8]
++         </aFpsMaxGain>
++        </AEC>
++        <BLS index="1" type="cell" size="[1 1]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 9]">
++               3840x2160
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               3840x2160
++            </resolution>
++                <blsData index="1" type="double" size="[1 4]">
++               [42 42 42 42]
++            </blsData>
++            </cell>
++        </BLS>
++        <DEGAMMA index="1" type="cell" size="[1 1]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 6]">
++               linear
++            </name>
++                <degamma_dx index="1" type="double" size="[1 16]">
++               [256 512 768 1024 1280 1536 1792 2048 2304 2560 2816 3072 3328 3584 3840 4096]
++            </degamma_dx>
++                <degamma_y index="1" type="double" size="[1 17]">
++               [0 256 512 768 1024 1280 1536 1792 2048 2304 2560 2816 3072 3328 3584 3840 4095]
++            </degamma_y>
++            </cell>
++        </DEGAMMA>
++        <WDR index="1" type="struct" size="[1 1]">
++            <tbd index="1" type="double" size="[1 1]">
++            [ -1]
++         </tbd>
++            <curve1 index="1" type="struct" size="[1 1]">
++                <xval index="1" type="double" size="[1 33]">
++               [-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1]
++            </xval>
++                <yval index="1" type="double" size="[1 33]">
++               [-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1]
++            </yval>
++            </curve1>
++            <curve2 index="1" type="struct" size="[1 1]">
++                <xval index="1" type="double" size="[1 33]">
++               [-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1]
++            </xval>
++                <yval index="1" type="double" size="[1 33]">
++               [-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1]
++            </yval>
++            </curve2>
++        </WDR>
++        <CAC index="1" type="cell" size="[1 1]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 9]">
++               3840x2160
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               3840x2160
++            </resolution>
++                <x_normshift index="1" type="double" size="[1 1]">
++               [ 7]
++            </x_normshift>
++                <x_normfactor index="1" type="double" size="[1 1]">
++               [ 29]
++            </x_normfactor>
++                <y_normshift index="1" type="double" size="[1 1]">
++               [ 7]
++            </y_normshift>
++                <y_normfactor index="1" type="double" size="[1 1]">
++               [ 29]
++            </y_normfactor>
++                <x_offset index="1" type="double" size="[1 1]">
++               [ 0]
++            </x_offset>
++                <y_offset index="1" type="double" size="[1 1]">
++               [ 0]
++            </y_offset>
++                <red_parameters index="1" type="double" size="[1 3]">
++               [-0.9375 1.25 -2.375]
++            </red_parameters>
++                <blue_parameters index="1" type="double" size="[1 3]">
++               [-0.25 -6.6875 6.875]
++            </blue_parameters>
++            </cell>
++        </CAC>
++        <DPF index="1" type="cell" size="[1 1]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 9]">
++               3840x2160
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               3840x2160
++            </resolution>
++                <NLL_SEGMENTATION index="1" type="double" size="[1 1]">
++               [ 1]
++            </NLL_SEGMENTATION>
++                <nll_coeff_n index="1" type="double" size="[1 17]">
++               [596 412 334 288 257 217 191 173 159 139 125 114 99 89 81 75 71]
++            </nll_coeff_n>
++                <SigmaGreen index="1" type="double" size="[1 1]">
++               [ 4]
++            </SigmaGreen>
++                <SigmaRedBlue index="1" type="double" size="[1 1]">
++               [ 4]
++            </SigmaRedBlue>
++                <Gradient index="1" type="double" size="[1 1]">
++               [ 0.15]
++            </Gradient>
++                <Offset index="1" type="double" size="[1 1]">
++               [ 0]
++            </Offset>
++                <NlGains index="1" type="double" size="[1 4]">
++               [1 1 1 1]
++            </NlGains>
++            </cell>
++        </DPF>
++        <DPCC index="1" type="cell" size="[1 1]">
++            <cell index="1" type="struct" size="[1 1]">
++                <name index="1" type="char" size="[1 9]">
++               3840x2160
++            </name>
++                <resolution index="1" type="char" size="[1 9]">
++               3840x2160
++            </resolution>
++                <register index="1" type="cell" size="[1 23]">
++                    <cell index="1" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 13]">
++                     ISP_DPCC_MODE
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0004
++                  </value>
++                    </cell>
++                    <cell index="2" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_OUT_MODE
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0003
++                  </value>
++                    </cell>
++                    <cell index="3" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 16]">
++                     ISP_DPCC_SET_USE
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0007
++                  </value>
++                    </cell>
++                    <cell index="4" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 21]">
++                     ISP_DPCC_METHODS_SET1
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x1D1D
++                  </value>
++                    </cell>
++                    <cell index="5" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 21]">
++                     ISP_DPCC_METHODS_SET2
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0707
++                  </value>
++                    </cell>
++                    <cell index="6" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 21]">
++                     ISP_DPCC_METHODS_SET3
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x1F1F
++                  </value>
++                    </cell>
++                    <cell index="7" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 22]">
++                     ISP_DPCC_LINE_THRESH_1
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0808
++                  </value>
++                    </cell>
++                    <cell index="8" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 23]">
++                     ISP_DPCC_LINE_MAD_FAC_1
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0404
++                  </value>
++                    </cell>
++                    <cell index="9" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_PG_FAC_1
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0403
++                  </value>
++                    </cell>
++                    <cell index="10" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 21]">
++                     ISP_DPCC_RND_THRESH_1
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0A0A
++                  </value>
++                    </cell>
++                    <cell index="11" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_RG_FAC_1
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x2020
++                  </value>
++                    </cell>
++                    <cell index="12" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 22]">
++                     ISP_DPCC_LINE_THRESH_2
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x100C
++                  </value>
++                    </cell>
++                    <cell index="13" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 23]">
++                     ISP_DPCC_LINE_MAD_FAC_2
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x1810
++                  </value>
++                    </cell>
++                    <cell index="14" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_PG_FAC_2
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0403
++                  </value>
++                    </cell>
++                    <cell index="15" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 21]">
++                     ISP_DPCC_RND_THRESH_2
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0808
++                  </value>
++                    </cell>
++                    <cell index="16" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_RG_FAC_2
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0808
++                  </value>
++                    </cell>
++                    <cell index="17" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 22]">
++                     ISP_DPCC_LINE_THRESH_3
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x2020
++                  </value>
++                    </cell>
++                    <cell index="18" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 23]">
++                     ISP_DPCC_LINE_MAD_FAC_3
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0404
++                  </value>
++                    </cell>
++                    <cell index="19" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_PG_FAC_3
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0403
++                  </value>
++                    </cell>
++                    <cell index="20" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 21]">
++                     ISP_DPCC_RND_THRESH_3
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0806
++                  </value>
++                    </cell>
++                    <cell index="21" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_RG_FAC_3
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0404
++                  </value>
++                    </cell>
++                    <cell index="22" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 18]">
++                     ISP_DPCC_RO_LIMITS
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0A0A
++                  </value>
++                    </cell>
++                    <cell index="23" type="struct" size="[1 1]">
++                        <name index="1" type="char" size="[1 17]">
++                     ISP_DPCC_RND_OFFS
++                  </name>
++                        <value index="1" type="char" size="[1 6]">
++                     0x0FFF
++                  </value>
++                    </cell>
++                </register>
++            </cell>
++        </DPCC>
++    </sensor>
++    <system type="struct" size="[1 1]">
++        <AFPS index="1" type="struct" size="[1 1]">
++            <aFpsDefault index="1" type="char" size="[1 2]">
++            on
++         </aFpsDefault>
++        </AFPS>
++    </system>
++    <tuning>
++        <ae enable="true" bypass="false">
++            <afps afps="false"/>
++            <flicker.period>1</flicker.period>
++            <damping.over>0.30000001</damping.over>
++            <damping.under>0.2</damping.under>
++            <set.point>90</set.point>
++            <tolerance>10</tolerance>
++            <weight>[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]</weight>
++        </ae>
++        <af enable="true">
++            <algorithm oneshot="false">2</algorithm>
++            <length>0</length>
++            <mode>2</mode>
++        </af>
++        <avs/>
++        <awb enable="true">
++            <damping>true</damping>
++            <index>4</index>
++            <mode>2</mode>
++        </awb>
++        <bls bypass="true">
++            <red>42</red>
++            <green.b>42</green.b>
++            <green.r>42</green.r>
++            <blue>42</blue>
++        </bls>
++        <cac enable="true"/>
++        <cnr enable="true">
++            <threshold.tc.1>3310</threshold.tc.1>
++            <threshold.tc.2>3310</threshold.tc.2>
++        </cnr>
++        <cproc enable="true">
++            <config>AQAAAAEAAAABAAAAAACAPwDeMqsAAIU/AAAAQA==</config>
++        </cproc>
++        <demosaic enable="true">
++            <mode>1</mode>
++            <threshold>0</threshold>
++        </demosaic>
++        <nr3d/>
++        <dpcc enable="true"/>
++        <dpf enable="true">
++            <gradient>0.5</gradient>
++            <offset>0</offset>
++            <minimum.bound>2</minimum.bound>
++            <division.factor>64</division.factor>
++            <sigma.green>1</sigma.green>
++            <sigma.red.blue>1</sigma.red.blue>
++        </dpf>
++        <ee/>
++        <gc enable="true">
++            <curve>AQAAAAAAHgBEAJQA3ABUAaoB5gEcAmwCsgLpAj4DhAO2A94D/wMAAA==</curve>
++        </gc>
++        <hdr enable="false">
++            <exposure.ratio>16</exposure.ratio>
++            <extension.bit>3</extension.bit>
++        </hdr>
++        <ie/>
++        <images>
++            <image>
++                <file></file>
++            </image>
++            <image>
++                <file></file>
++            </image>
++            <image>
++                <file></file>
++            </image>
++            <image>
++                <file></file>
++            </image>
++        </images>
++        <inputs>
++            <input>
++                <type>1</type>
++            </input>
++            <input>
++                <type>10</type>
++            </input>
++            <input>
++                <type>65520</type>
++            </input>
++            <input>
++                <type>0</type>
++            </input>
++            <index>0</index>
++        </inputs>
++        <lsc enable="true" adaptive="false"/>
++        <paths>
++            <path index="0">
++                <height>2160</height>
++                <layout>2</layout>
++                <mode>4</mode>
++                <width>3840</width>
++            </path>
++            <path index="1">
++                <height>0</height>
++                <layout>2</layout>
++                <mode>1</mode>
++                <width>0</width>
++            </path>
++            <path index="2">
++                <height>0</height>
++                <layout>2</layout>
++                <mode>1</mode>
++                <width>0</width>
++            </path>
++            <path index="3">
++                <height>0</height>
++                <layout>2</layout>
++                <mode>1</mode>
++                <width>0</width>
++            </path>
++            <path index="4">
++                <height>0</height>
++                <layout>2</layout>
++                <mode>1</mode>
++                <width>0</width>
++            </path>
++        </paths>
++        <sensors>
++            <sensor>
++                <calib.file>AR0830.xml</calib.file>
++                <driver.file>ar0830.drv</driver.file>
++                <ec>
++                    <gain>1.0957031</gain>
++                    <hdr.ratio>0</hdr.ratio>
++                    <integration.time>0.019995714</integration.time>
++                </ec>
++                <test.pattern enable="false"/>
++            </sensor>
++            <sensor>
++                <calib.file></calib.file>
++                <driver.file></driver.file>
++                <ec>
++                    <gain>0</gain>
++                    <hdr.ratio>0</hdr.ratio>
++                    <integration.time>0</integration.time>
++                </ec>
++                <test.pattern enable="false"/>
++            </sensor>
++            <sensor>
++                <calib.file></calib.file>
++                <driver.file></driver.file>
++                <ec>
++                    <gain>0</gain>
++                    <hdr.ratio>0</hdr.ratio>
++                    <integration.time>0</integration.time>
++                </ec>
++                <test.pattern enable="false"/>
++            </sensor>
++            <sensor>
++                <calib.file></calib.file>
++                <driver.file></driver.file>
++                <ec>
++                    <gain>0</gain>
++                    <hdr.ratio>0</hdr.ratio>
++                    <integration.time>0</integration.time>
++                </ec>
++                <test.pattern enable="false"/>
++            </sensor>
++        </sensors>
++        <simp enable="true"/>
++        <wb>
++            <cc.matrix>[2.2109375,-0.9296875,-0.265625,-0.609375,1.9375,-0.2578125,0.0,-0.9375,2.015625]</cc.matrix>
++            <cc.offset>
++                <blue>-88</blue>
++                <green>-71</green>
++                <red>-58</red>
++            </cc.offset>
++            <wb.gains>
++                <blue>2.4101562</blue>
++                <green.b>1</green.b>
++                <green.r>1</green.r>
++                <red>1.1640625</red>
++            </wb.gains>
++        </wb>
++        <wdr>
++            <v1 enable="true">
++                <d.y>[0,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4]</d.y>
++                <y.m>[0,124,248,372,496,620,744,868,992,1117,1241,1365,1489,1613,1737,1861,1985,2110,2234,2358,2482,2606,2730,2854,2978,3103,3227,3351,3475,3599,3723,3847,3971]</y.m>
++            </v1>
++            <v2 enable="true">
++                <strength>0</strength>
++            </v2>
++            <v3 enable="true" auto="false">
++                <gain.max>2</gain.max>
++                <strength>50</strength>
++                <strength.global>0</strength.global>
++                <table>null</table>
++            </v3>
++        </wdr>
++        <dehaze/>
++        <filter enable="true" auto="false">
++            <denoise>5</denoise>
++            <sharpen>6</sharpen>
++            <table>null</table>
++        </filter>
++        <dewarp enable="false"/>
++    </tuning>
++</matfile>
++
+diff --git a/units/isi/drv/AR0830/calib/CMakeLists.txt b/units/isi/drv/AR0830/calib/CMakeLists.txt
+new file mode 100644
+index 0000000..9944bca
+--- /dev/null
++++ b/units/isi/drv/AR0830/calib/CMakeLists.txt
+@@ -0,0 +1,44 @@
++cmake_minimum_required(VERSION 2.6)
++
++# use upper level module name
++
++# get calib data filenames
++file(GLOB_RECURSE calib_files *.xml)
++list(SORT calib_files)
++
++# a nice helper function
++function(add_calib_target ${calib_file})
++    # get calib data file's base name
++    get_filename_component(base_name ${calib_file} NAME_WE)
++
++    # add target to put sensor driver calibration data file into the 'bin' output and create a similar named symlink to the driver as well
++    add_custom_target(${base_name}_calib
++                      ALL
++                      COMMAND ${CMAKE_COMMAND} -E copy ${calib_file} ${LIB_ROOT}/${CMAKE_BUILD_TYPE}/bin/${base_name}.xml
++                      #COMMAND ${CMAKE_COMMAND} -E create_symlink ${module}.drv ${LIB_ROOT}/${CMAKE_BUILD_TYPE}/bin/${base_name}.drv
++                      DEPENDS ${calib_file}
++                      COMMENT "Configuring ${base_name} calibration database"
++                      )
++
++#    add_dependencies(${module}_static
++#                     ${base_name}_calib
++#                     )
++
++    add_dependencies(${module}_shared
++                     ${base_name}_calib
++                     )
++
++    # install the sensor driver config & similar named driver symlink as well, but to 'bin' location!
++    install(FILES       ${calib_file}
++            DESTINATION ${CMAKE_INSTALL_PREFIX}/bin
++            RENAME      ${base_name}.xml
++            )
++    install(CODE "${CMAKE_COMMAND} -E create_symlink ${module}.drv ${CMAKE_INSTALL_PREFIX}/bin/${base_name}.drv")
++endfunction(add_calib_target)
++
++# loop over all calib data files
++foreach(calib_file ${calib_files})
++    add_calib_target(calib_file)
++endforeach(calib_file)
++
++
+diff --git a/units/isi/drv/AR0830/include_priv/AR0830_priv.h b/units/isi/drv/AR0830/include_priv/AR0830_priv.h
+new file mode 100644
+index 0000000..cdab916
+--- /dev/null
++++ b/units/isi/drv/AR0830/include_priv/AR0830_priv.h
+@@ -0,0 +1,243 @@
++/****************************************************************************
++ *
++ * Copyright (c) 2020 VeriSilicon Holdings Co., Ltd.
++ * Copyright 2023-2025 NXP
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ *****************************************************************************/
++/**
++ * @file AR0830_priv.h
++ *
++ * @brief Interface description for image sensor specific implementation (iss).
++ *
++ *****************************************************************************/
++/**
++ * @page module_name_page Module Name
++ * Describe here what this module does.
++ *
++ * For a detailed list of functions and implementation detail refer to:
++ * - @ref module_name
++ *
++ * @defgroupar0830_priv
++ * @{
++ *
++ */
++#ifndef __AR0830_PRIV_H__
++#define __AR0830_PRIV_H__
++
++#include <ebase/types.h>
++#include <common/return_codes.h>
++#include <hal/hal_api.h>
++#include <isi/isi_common.h>
++#include "vvsensor.h"
++
++
++
++#ifdef __cplusplus
++extern "C"
++{
++#endif
++
++
++
++/*****************************************************************************
++ * SC control registers
++ *****************************************************************************/
++#define AR0830_PIDH                         (0x300A)  //R  - Product ID High Byte MSBs
++#define AR0830_PIDL                         (0x300B)  //R  - Product ID Low Byte LSBs
++
++/*****************************************************************************
++ * Default values
++ *****************************************************************************/
++
++ // Make sure that these static settings are reflecting the capabilities defined
++// in IsiGetCapsIss (further dynamic setup may alter these default settings but
++// often does not if there is no choice available).
++
++/*****************************************************************************
++ * SC control registers
++ *****************************************************************************/
++#define AR0830_PIDH_DEFAULT                        (0x27) //read only
++#define AR0830_PIDL_DEFAULT                        (0x70) //read only
++
++typedef struct AR0830_Context_s
++{
++    IsiSensorContext_t  IsiCtx;                 /**< common context of ISI and ISI driver layer; @note: MUST BE FIRST IN DRIVER CONTEXT */
++
++    struct vvcam_mode_info SensorMode;
++    uint32_t            KernelDriverFlag;
++    char                SensorRegCfgFile[64];
++
++    uint32_t              HdrMode;
++    uint32_t              Resolution;
++    uint32_t              MaxFps;
++    uint32_t              MinFps;
++    uint32_t              CurrFps;
++    //// modify below here ////
++
++    IsiSensorConfig_t   Config;                 /**< sensor configuration */
++    bool_t              Configured;             /**< flags that config was applied to sensor */
++    bool_t              Streaming;              /**< flags that csensor is streaming data */
++    bool_t              TestPattern;            /**< flags that sensor is streaming test-pattern */
++
++    bool_t              isAfpsRun;              /**< if true, just do anything required for Afps parameter calculation, but DON'T access SensorHW! */
++
++    float               one_line_exp_time;
++    uint16_t            MaxIntegrationLine;
++    uint16_t            MinIntegrationLine;
++    uint32_t            gain_accuracy;
++
++    uint16_t            FrameLengthLines;       /**< frame line length */
++    uint16_t            CurFrameLengthLines;
++
++    float               AecMinGain;
++    float               AecMaxGain;
++    float               AecMinIntegrationTime;
++    float               AecMaxIntegrationTime;
++
++    float               AecIntegrationTimeIncrement; /**< _smallest_ increment the sensor/driver can handle (e.g. used for sliders in the application) */
++    float               AecGainIncrement;            /**< _smallest_ increment the sensor/driver can handle (e.g. used for sliders in the application) */
++
++    float               AecCurIntegrationTime;
++    float               AecCurVSIntegrationTime;
++    float               AecCurLongIntegrationTime;
++    float               AecCurGain;
++    float               AecCurVSGain;
++    float               AecCurLongGain;
++    // added 02/02
++    uint32_t            LastExpLine;
++    uint32_t            LastVsExpLine;
++    uint32_t            LastLongExpLine;
++
++    uint32_t            LastGain;
++    uint32_t            LastVsGain;
++    uint32_t            LastLongGain;
++
++    bool                GroupHold;
++    uint32_t            OldGain;
++    uint32_t            OldVsGain;
++    uint32_t            OldIntegrationTime;
++    uint32_t            OldVsIntegrationTime;
++    uint32_t            OldGainHcg;
++    uint32_t            OldAGainHcg;
++    uint32_t            OldGainLcg;
++    uint32_t            OldAGainLcg;
++    int                 subdev;
++    // bool                enableHdr;
++    uint8_t             pattern;
++
++    float               CurHdrRatio;
++} AR0830_Context_t;
++
++static RESULT AR0830_IsiCreateSensorIss(IsiSensorInstanceConfig_t *
++                          pConfig);
++
++static RESULT AR0830_IsiInitSensorIss(IsiSensorHandle_t handle);
++
++static RESULT AR0830_IsiReleaseSensorIss(IsiSensorHandle_t handle);
++
++static RESULT AR0830_IsiGetCapsIss(IsiSensorHandle_t handle,
++                         IsiSensorCaps_t * pIsiSensorCaps);
++
++static RESULT AR0830_IsiSetupSensorIss(IsiSensorHandle_t handle,
++                         const IsiSensorConfig_t *
++                         pConfig);
++
++static RESULT AR0830_IsiSensorSetStreamingIss(IsiSensorHandle_t handle,
++                               bool_t on);
++
++static RESULT AR0830_IsiSensorSetPowerIss(IsiSensorHandle_t handle,
++                            bool_t on);
++
++static RESULT AR0830_IsiGetSensorRevisionIss(IsiSensorHandle_t handle,
++                               uint32_t * p_value);
++
++static RESULT AR0830_IsiSetBayerPattern(IsiSensorHandle_t handle,
++                          uint8_t pattern);
++
++static RESULT AR0830_IsiGetGainLimitsIss(IsiSensorHandle_t handle,
++                             float *pMinGain,
++                             float *pMaxGain);
++
++static RESULT AR0830_IsiGetIntegrationTimeLimitsIss(IsiSensorHandle_t
++                                 handle,
++                                 float
++                                 *pMinIntegrationTime,
++                                 float
++                                 *pMaxIntegrationTime);
++
++static RESULT AR0830_IsiExposureControlIss(IsiSensorHandle_t handle,
++                            float NewGain,
++                            float NewIntegrationTime,
++                            uint8_t *
++                            pNumberOfFramesToSkip,
++                            float *pSetGain,
++                            float *pSetIntegrationTime,
++                            float *hdr_ratio);
++
++static RESULT AR0830_IsiGetGainIss(IsiSensorHandle_t handle,
++                        float *pSetGain);
++
++static RESULT AR0830_IsiGetVSGainIss(IsiSensorHandle_t handle,
++                          float *pSetGain);
++
++static RESULT AR0830_IsiGetGainIncrementIss(IsiSensorHandle_t handle,
++                             float *pIncr);
++
++static RESULT AR0830_IsiSetGainIss(IsiSensorHandle_t handle,
++                        float NewGain, float *pSetGain,
++                        float *hdr_ratio);
++
++#if 0
++static RESULT AR0830_IsiSetVSGainIss(IsiSensorHandle_t handle,
++                          float NewIntegrationTime,
++                          float NewGain, float *pSetGain,
++                          float *hdr_ratio);
++#endif
++
++static RESULT AR0830_IsiGetIntegrationTimeIss(IsiSensorHandle_t handle,
++                               float
++                               *pSetIntegrationTime);
++
++static RESULT AR0830_IsiGetVSIntegrationTimeIss(IsiSensorHandle_t
++                             handle,
++                             float
++                             *pSetIntegrationTime);
++
++static RESULT AR0830_IsiGetIntegrationTimeIncrementIss(IsiSensorHandle_t handle,
++                             float *pIncr);
++
++static RESULT AR0830_IsiSetIntegrationTimeIss(IsiSensorHandle_t handle,
++                               float NewIntegrationTime,
++                               float
++                               *pSetIntegrationTime,
++                               uint8_t *
++                               pNumberOfFramesToSkip,
++                               float *hdr_ratio);
++
++#if 0
++static RESULT AR0830_IsiSetVSIntegrationTimeIss(IsiSensorHandle_t
++                             handle,
++                             float
++                             NewIntegrationTime,
++                             float
++                             *pSetIntegrationTime,
++                             uint8_t *
++                             pNumberOfFramesToSkip,
++                             float *hdr_ratio);
++#endif
++
++RESULT AR0830_IsiGetResolutionIss(IsiSensorHandle_t handle, uint16_t *pwidth, uint16_t *pheight);
++
++static RESULT AR0830_IsiResetSensorIss(IsiSensorHandle_t handle);
++
++
++#ifdef __cplusplus
++}
++#endif
++
++/* @}ar0830priv */
++
++#endif    /* __AR0830PRIV_H__ */
++
+diff --git a/units/isi/drv/AR0830/source/AR0830.c b/units/isi/drv/AR0830/source/AR0830.c
+new file mode 100644
+index 0000000..78d5520
+--- /dev/null
++++ b/units/isi/drv/AR0830/source/AR0830.c
+@@ -0,0 +1,1314 @@
++/****************************************************************************
++ *
++ * Copyright (c) 2020 VeriSilicon Holdings Co., Ltd.
++ * Copyright 2023-2025 NXP
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ *****************************************************************************/
++
++#include <ebase/types.h>
++#include <ebase/trace.h>
++#include <ebase/builtins.h>
++#include <common/return_codes.h>
++#include <common/misc.h>
++#include <sys/ioctl.h>
++#include <fcntl.h>
++#include "isi.h"
++#include "isi_iss.h"
++#include "isi_priv.h"
++#include "vvsensor.h"
++
++CREATE_TRACER( AR0830_INFO , "AR0830: ", INFO,    0);
++CREATE_TRACER( AR0830_WARN , "AR0830: ", WARNING, 0);
++CREATE_TRACER( AR0830_ERROR, "AR0830: ", ERROR,   1);
++
++#ifdef SUBDEV_V4L2
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <fcntl.h>
++#include <linux/videodev2.h>
++#include <linux/v4l2-subdev.h>
++#endif
++
++static const char SensorName[16] = "ar0830";
++
++typedef struct AR0830_Context_s
++{
++    IsiSensorContext_t  IsiCtx;
++    struct vvcam_mode_info_s CurMode;
++    IsiSensorAeInfo_t AeInfo;
++    IsiSensorIntTime_t IntTime;
++    uint32_t LongIntLine;
++    uint32_t IntLine;
++    uint32_t ShortIntLine;
++    IsiSensorGain_t SensorGain;
++    uint32_t minAfps;
++    uint64_t AEStartExposure;
++    int motor_fd;
++    uint32_t focus_mode;
++} AR0830_Context_t;
++
++static inline int OpenMotorDevice(const vvcam_lens_t *pfocus_lens)
++{
++    int filep;
++    char szFile[32];
++    struct v4l2_capability caps;
++    for (int i = 0; i < 20; i++) {
++        sprintf(szFile, "/dev/v4l-subdev%d", i);
++        filep = open(szFile, O_RDWR | O_NONBLOCK);
++        if (filep < 0) {
++            continue;
++        }
++
++        if (ioctl(filep, VIDIOC_QUERYCAP, &caps) < 0) {
++            close(filep);
++            continue;
++        }
++
++        if (strcmp((char*) caps.driver, (char*) pfocus_lens->name)
++            || (atoi((char *)caps.bus_info) != pfocus_lens->id)) {
++            close(filep);
++            continue;
++        } else {
++            return filep;
++        }
++    }
++    return -1;
++}
++
++static RESULT AR0830_IsiSensorSetPowerIss(IsiSensorHandle_t handle, bool_t on)
++{
++    int ret = 0;
++
++    TRACE( AR0830_INFO, "%s: (enter)\n", __func__);
++    TRACE( AR0830_INFO, "%s: set power %d\n", __func__,on);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    int32_t power = on;
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_POWER, &power);
++    if (ret != 0){
++        TRACE(AR0830_ERROR, "%s set power %d error\n", __func__,power);
++        return RET_FAILURE;
++    }
++
++    TRACE( AR0830_INFO, "%s: (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiSensorGetClkIss(IsiSensorHandle_t handle,
++                                        struct vvcam_clk_s *pclk)
++{
++    int ret = 0;
++
++    TRACE( AR0830_INFO, "%s: (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    if (!pclk)
++        return RET_NULL_POINTER;
++
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_G_CLK, pclk);
++    if (ret != 0) {
++        TRACE(AR0830_ERROR, "%s get clock error\n", __func__);
++        return RET_FAILURE;
++    } 
++    
++    TRACE( AR0830_INFO, "%s: status:%d sensor_mclk:%d csi_max_pixel_clk:%d\n",
++        __func__, pclk->status, pclk->sensor_mclk, pclk->csi_max_pixel_clk);
++    TRACE( AR0830_INFO, "%s: (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiSensorSetClkIss(IsiSensorHandle_t handle,
++                                        struct vvcam_clk_s *pclk)
++{
++    int ret = 0;
++
++    TRACE( AR0830_INFO, "%s: (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    if (pclk == NULL)
++        return RET_NULL_POINTER;
++    
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_CLK, &pclk);
++    if (ret != 0) {
++        TRACE(AR0830_ERROR, "%s set clk error\n", __func__);
++        return RET_FAILURE;
++    }
++
++    TRACE( AR0830_INFO, "%s: status:%d sensor_mclk:%d csi_max_pixel_clk:%d\n",
++        __func__, pclk->status, pclk->sensor_mclk, pclk->csi_max_pixel_clk);
++
++    TRACE( AR0830_INFO, "%s: (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiResetSensorIss(IsiSensorHandle_t handle)
++{
++    int ret = 0;
++
++    TRACE( AR0830_INFO, "%s: (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_RESET, NULL);
++    if (ret != 0) {
++        TRACE(AR0830_ERROR, "%s set reset error\n", __func__);
++        return RET_FAILURE;
++    }
++
++    TRACE( AR0830_INFO, "%s: (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiRegisterReadIss(IsiSensorHandle_t handle,
++                                        const uint32_t address,
++                                        uint32_t * pValue)
++{
++    int32_t ret = 0;
++
++    TRACE(AR0830_INFO, "%s (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    struct vvcam_sccb_data_s sccb_data;
++    sccb_data.addr = address;
++    sccb_data.data = 0;
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_READ_REG, &sccb_data);
++    if (ret != 0) {
++        TRACE(AR0830_ERROR, "%s: read sensor register error!\n", __func__);
++        return (RET_FAILURE);
++    }
++
++    *pValue = sccb_data.data;
++
++    TRACE(AR0830_INFO, "%s (exit) \n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiRegisterWriteIss(IsiSensorHandle_t handle,
++                                        const uint32_t address,
++                                        const uint32_t value)
++{
++    int ret = 0;
++
++    TRACE(AR0830_INFO, "%s (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    struct vvcam_sccb_data_s sccb_data;
++    sccb_data.addr = address;
++    sccb_data.data = value;
++
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_WRITE_REG, &sccb_data);
++    if (ret != 0) {
++        TRACE(AR0830_ERROR, "%s: write sensor register error!\n", __func__);
++        return (RET_FAILURE);
++    }
++
++    TRACE(AR0830_INFO, "%s (exit) \n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_UpdateIsiAEInfo(IsiSensorHandle_t handle)
++{
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++
++    uint32_t exp_line_time = pAR0830Ctx->CurMode.ae_info.one_line_exp_time_ns;
++
++    IsiSensorAeInfo_t *pAeInfo = &pAR0830Ctx->AeInfo;
++    pAeInfo->oneLineExpTime = (exp_line_time << ISI_EXPO_PARAS_FIX_FRACBITS) / 1000;
++
++    if (pAR0830Ctx->CurMode.hdr_mode == SENSOR_MODE_LINEAR) {
++        pAeInfo->maxIntTime.linearInt =
++            pAR0830Ctx->CurMode.ae_info.max_integration_line * pAeInfo->oneLineExpTime;
++        pAeInfo->minIntTime.linearInt =
++            pAR0830Ctx->CurMode.ae_info.min_integration_line * pAeInfo->oneLineExpTime;
++        pAeInfo->maxAGain.linearGainParas = pAR0830Ctx->CurMode.ae_info.max_again;
++        pAeInfo->minAGain.linearGainParas = pAR0830Ctx->CurMode.ae_info.min_again;
++        pAeInfo->maxDGain.linearGainParas = pAR0830Ctx->CurMode.ae_info.max_dgain;
++        pAeInfo->minDGain.linearGainParas = pAR0830Ctx->CurMode.ae_info.min_dgain;
++    } else {
++        switch (pAR0830Ctx->CurMode.stitching_mode) {
++            case SENSOR_STITCHING_DUAL_DCG:
++            case SENSOR_STITCHING_3DOL:
++            case SENSOR_STITCHING_LINEBYLINE:
++                pAeInfo->maxIntTime.triInt.triSIntTime =
++                    pAR0830Ctx->CurMode.ae_info.max_vsintegration_line * pAeInfo->oneLineExpTime;
++                pAeInfo->minIntTime.triInt.triSIntTime =
++                    pAR0830Ctx->CurMode.ae_info.min_vsintegration_line * pAeInfo->oneLineExpTime;
++                
++                pAeInfo->maxIntTime.triInt.triIntTime =
++                    pAR0830Ctx->CurMode.ae_info.max_integration_line * pAeInfo->oneLineExpTime;
++                pAeInfo->minIntTime.triInt.triIntTime =
++                    pAR0830Ctx->CurMode.ae_info.min_integration_line * pAeInfo->oneLineExpTime;
++
++                if (pAR0830Ctx->CurMode.stitching_mode == SENSOR_STITCHING_DUAL_DCG) {
++                    pAeInfo->maxIntTime.triInt.triLIntTime = pAeInfo->maxIntTime.triInt.triIntTime;
++                    pAeInfo->minIntTime.triInt.triLIntTime = pAeInfo->minIntTime.triInt.triIntTime;
++                } else {
++                    pAeInfo->maxIntTime.triInt.triLIntTime =
++                        pAR0830Ctx->CurMode.ae_info.max_longintegration_line * pAeInfo->oneLineExpTime;
++                    pAeInfo->minIntTime.triInt.triLIntTime =
++                        pAR0830Ctx->CurMode.ae_info.min_longintegration_line * pAeInfo->oneLineExpTime;
++                }
++
++                pAeInfo->maxAGain.triGainParas.triSGain = pAR0830Ctx->CurMode.ae_info.max_short_again;
++                pAeInfo->minAGain.triGainParas.triSGain = pAR0830Ctx->CurMode.ae_info.min_short_again;
++                pAeInfo->maxDGain.triGainParas.triSGain = pAR0830Ctx->CurMode.ae_info.max_short_dgain;
++                pAeInfo->minDGain.triGainParas.triSGain = pAR0830Ctx->CurMode.ae_info.min_short_dgain;
++
++                pAeInfo->maxAGain.triGainParas.triGain = pAR0830Ctx->CurMode.ae_info.max_again;
++                pAeInfo->minAGain.triGainParas.triGain = pAR0830Ctx->CurMode.ae_info.min_again;
++                pAeInfo->maxDGain.triGainParas.triGain = pAR0830Ctx->CurMode.ae_info.max_dgain;
++                pAeInfo->minDGain.triGainParas.triGain = pAR0830Ctx->CurMode.ae_info.min_dgain;
++
++                pAeInfo->maxAGain.triGainParas.triLGain = pAR0830Ctx->CurMode.ae_info.max_long_again;
++                pAeInfo->minAGain.triGainParas.triLGain = pAR0830Ctx->CurMode.ae_info.min_long_again;
++                pAeInfo->maxDGain.triGainParas.triLGain = pAR0830Ctx->CurMode.ae_info.max_long_dgain;
++                pAeInfo->minDGain.triGainParas.triLGain = pAR0830Ctx->CurMode.ae_info.min_long_dgain;
++                break;
++            case SENSOR_STITCHING_DUAL_DCG_NOWAIT:
++            case SENSOR_STITCHING_16BIT_COMPRESS:
++            case SENSOR_STITCHING_L_AND_S:
++            case SENSOR_STITCHING_2DOL:
++                pAeInfo->maxIntTime.dualInt.dualIntTime =
++                    pAR0830Ctx->CurMode.ae_info.max_integration_line * pAeInfo->oneLineExpTime;
++                pAeInfo->minIntTime.dualInt.dualIntTime =
++                    pAR0830Ctx->CurMode.ae_info.min_integration_line * pAeInfo->oneLineExpTime;
++
++                if (pAR0830Ctx->CurMode.stitching_mode == SENSOR_STITCHING_DUAL_DCG_NOWAIT) {
++                    pAeInfo->maxIntTime.dualInt.dualSIntTime = pAeInfo->maxIntTime.dualInt.dualIntTime;
++                    pAeInfo->minIntTime.dualInt.dualSIntTime = pAeInfo->minIntTime.dualInt.dualIntTime;
++                } else {
++                    pAeInfo->maxIntTime.dualInt.dualSIntTime =
++                        pAR0830Ctx->CurMode.ae_info.max_vsintegration_line * pAeInfo->oneLineExpTime;
++                    pAeInfo->minIntTime.dualInt.dualSIntTime =
++                        pAR0830Ctx->CurMode.ae_info.min_vsintegration_line * pAeInfo->oneLineExpTime;
++                }
++                
++                if (pAR0830Ctx->CurMode.stitching_mode == SENSOR_STITCHING_DUAL_DCG_NOWAIT) {
++                    pAeInfo->maxAGain.dualGainParas.dualSGain = pAR0830Ctx->CurMode.ae_info.max_again;
++                    pAeInfo->minAGain.dualGainParas.dualSGain = pAR0830Ctx->CurMode.ae_info.min_again;
++                    pAeInfo->maxDGain.dualGainParas.dualSGain = pAR0830Ctx->CurMode.ae_info.max_dgain;
++                    pAeInfo->minDGain.dualGainParas.dualSGain = pAR0830Ctx->CurMode.ae_info.min_dgain;
++                    pAeInfo->maxAGain.dualGainParas.dualGain  = pAR0830Ctx->CurMode.ae_info.max_long_again;
++                    pAeInfo->minAGain.dualGainParas.dualGain  = pAR0830Ctx->CurMode.ae_info.min_long_again;
++                    pAeInfo->maxDGain.dualGainParas.dualGain  = pAR0830Ctx->CurMode.ae_info.max_long_dgain;
++                    pAeInfo->minDGain.dualGainParas.dualGain  = pAR0830Ctx->CurMode.ae_info.min_long_dgain;
++                } else {
++                    pAeInfo->maxAGain.dualGainParas.dualSGain = pAR0830Ctx->CurMode.ae_info.max_short_again;
++                    pAeInfo->minAGain.dualGainParas.dualSGain = pAR0830Ctx->CurMode.ae_info.min_short_again;
++                    pAeInfo->maxDGain.dualGainParas.dualSGain = pAR0830Ctx->CurMode.ae_info.max_short_dgain;
++                    pAeInfo->minDGain.dualGainParas.dualSGain = pAR0830Ctx->CurMode.ae_info.min_short_dgain;
++                    pAeInfo->maxAGain.dualGainParas.dualGain  = pAR0830Ctx->CurMode.ae_info.max_again;
++                    pAeInfo->minAGain.dualGainParas.dualGain  = pAR0830Ctx->CurMode.ae_info.min_again;
++                    pAeInfo->maxDGain.dualGainParas.dualGain  = pAR0830Ctx->CurMode.ae_info.max_dgain;
++                    pAeInfo->minDGain.dualGainParas.dualGain  = pAR0830Ctx->CurMode.ae_info.min_dgain;
++                }
++                
++                break;
++            default:
++                break;
++        }
++    }
++    pAeInfo->gainStep = pAR0830Ctx->CurMode.ae_info.gain_step;
++    pAeInfo->currFps  = pAR0830Ctx->CurMode.ae_info.cur_fps;
++    pAeInfo->maxFps   = pAR0830Ctx->CurMode.ae_info.max_fps;
++    pAeInfo->minFps   = pAR0830Ctx->CurMode.ae_info.min_fps;
++    pAeInfo->minAfps  = pAR0830Ctx->CurMode.ae_info.min_afps;
++    pAeInfo->hdrRatio[0] = pAR0830Ctx->CurMode.ae_info.hdr_ratio.ratio_l_s;
++    pAeInfo->hdrRatio[1] = pAR0830Ctx->CurMode.ae_info.hdr_ratio.ratio_s_vs;
++
++    pAeInfo->intUpdateDlyFrm = pAR0830Ctx->CurMode.ae_info.int_update_delay_frm;
++    pAeInfo->gainUpdateDlyFrm = pAR0830Ctx->CurMode.ae_info.gain_update_delay_frm;
++
++    if (pAR0830Ctx->minAfps != 0) {
++        pAeInfo->minAfps = pAR0830Ctx->minAfps;
++    } 
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiGetSensorModeIss(IsiSensorHandle_t handle,
++                                         IsiSensorMode_t *pMode)
++{
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++
++    TRACE(AR0830_INFO, "%s (enter)\n", __func__);
++
++    if (pMode == NULL)
++        return (RET_NULL_POINTER);
++
++    memcpy(pMode, &pAR0830Ctx->CurMode, sizeof(IsiSensorMode_t));
++
++    TRACE(AR0830_INFO, "%s (exit) \n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiSetSensorModeIss(IsiSensorHandle_t handle,
++                                         IsiSensorMode_t *pMode)
++{
++    int ret = 0;
++
++    TRACE(AR0830_INFO, "%s (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    if (pMode == NULL)
++        return (RET_NULL_POINTER);
++
++    struct vvcam_mode_info_s sensor_mode;
++    memset(&sensor_mode, 0, sizeof(struct vvcam_mode_info_s));
++    sensor_mode.index = pMode->index;
++
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_SENSOR_MODE, &sensor_mode);
++    if (ret != 0) {
++        TRACE(AR0830_ERROR, "%s set sensor mode error\n", __func__);
++        return RET_FAILURE;
++    }
++
++    memset(&sensor_mode, 0, sizeof(struct vvcam_mode_info_s));
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_G_SENSOR_MODE, &sensor_mode);
++    if (ret != 0) {
++        TRACE(AR0830_ERROR, "%s set sensor mode failed", __func__);
++        return RET_FAILURE;
++    }
++    memcpy(&pAR0830Ctx->CurMode, &sensor_mode, sizeof(struct vvcam_mode_info_s));
++    AR0830_UpdateIsiAEInfo(handle);
++
++    TRACE(AR0830_INFO, "%s (exit) \n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiSensorSetStreamingIss(IsiSensorHandle_t handle,
++                                              bool_t on)
++{
++    int ret = 0;
++
++    TRACE(AR0830_INFO, "%s (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    uint32_t status = on;
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_STREAM, &status);
++    if (ret != 0){
++        TRACE(AR0830_ERROR, "%s set sensor stream %d error\n", __func__);
++        return RET_FAILURE;
++    }
++
++    TRACE(AR0830_INFO, "%s: set streaming %d\n", __func__, on);
++    TRACE(AR0830_INFO, "%s (exit) \n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiCreateSensorIss(IsiSensorInstanceConfig_t * pConfig)
++{
++    RESULT result = RET_SUCCESS;
++    AR0830_Context_t *pAR0830Ctx;
++
++    TRACE(AR0830_INFO, "%s (enter)\n", __func__);
++
++    if (!pConfig || !pConfig->pSensor || !pConfig->HalHandle)
++        return RET_NULL_POINTER;
++
++    pAR0830Ctx = (AR0830_Context_t *) malloc(sizeof(AR0830_Context_t));
++    if (!pAR0830Ctx)
++        return RET_OUTOFMEM;
++
++    memset(pAR0830Ctx, 0, sizeof(AR0830_Context_t));
++    pAR0830Ctx->IsiCtx.HalHandle = pConfig->HalHandle;
++    pAR0830Ctx->IsiCtx.pSensor   = pConfig->pSensor;
++    pConfig->hSensor = (IsiSensorHandle_t) pAR0830Ctx;
++
++    result = AR0830_IsiSensorSetPowerIss(pAR0830Ctx, BOOL_TRUE);
++    if (result != RET_SUCCESS) {
++        TRACE(AR0830_ERROR, "%s set power error\n", __func__);
++        return RET_FAILURE;
++    }
++    struct vvcam_clk_s clk;
++    memset(&clk, 0, sizeof(struct vvcam_clk_s));
++    result = AR0830_IsiSensorGetClkIss(pAR0830Ctx, &clk);
++    if (result != RET_SUCCESS) {
++        TRACE(AR0830_ERROR, "%s get clk error\n", __func__);
++        return RET_FAILURE;
++    }
++    clk.status = 1;
++    result = AR0830_IsiSensorSetClkIss(pAR0830Ctx, &clk);
++    if (result != RET_SUCCESS) {
++        TRACE(AR0830_ERROR, "%s set clk error\n", __func__);
++        return RET_FAILURE;
++    }
++    result = AR0830_IsiResetSensorIss(pAR0830Ctx);
++    if (result != RET_SUCCESS) {
++        TRACE(AR0830_ERROR, "%s retset sensor error\n", __func__);
++        return RET_FAILURE;
++    }
++
++    IsiSensorMode_t SensorMode;
++    SensorMode.index = pConfig->SensorModeIndex;
++    result = AR0830_IsiSetSensorModeIss(pAR0830Ctx, &SensorMode);
++    if (result != RET_SUCCESS) {
++        TRACE(AR0830_ERROR, "%s set sensor mode error\n", __func__);
++        return RET_FAILURE;
++    }
++
++    TRACE(AR0830_INFO, "%s (exit)\n", __func__);
++
++    return result;
++}
++
++static RESULT AR0830_IsiReleaseSensorIss(IsiSensorHandle_t handle)
++{
++    TRACE(AR0830_INFO, "%s (enter) \n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    if (pAR0830Ctx == NULL)
++        return (RET_WRONG_HANDLE);
++
++    AR0830_IsiSensorSetStreamingIss(pAR0830Ctx, BOOL_FALSE);
++    struct vvcam_clk_s clk;
++    memset(&clk, 0, sizeof(struct vvcam_clk_s));
++    AR0830_IsiSensorGetClkIss(pAR0830Ctx, &clk);
++    clk.status = 0;
++    AR0830_IsiSensorSetClkIss(pAR0830Ctx, &clk);
++    AR0830_IsiSensorSetPowerIss(pAR0830Ctx, BOOL_FALSE);
++    free(pAR0830Ctx);
++    pAR0830Ctx = NULL;
++
++    TRACE(AR0830_INFO, "%s (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiHalQuerySensorIss(HalHandle_t HalHandle,
++                                          IsiSensorModeInfoArray_t *pSensorMode)
++{
++    int ret = 0;
++
++    TRACE(AR0830_INFO, "%s (enter) \n", __func__);
++
++    if (HalHandle == NULL || pSensorMode == NULL)
++        return RET_NULL_POINTER;
++
++    HalContext_t *pHalCtx = (HalContext_t *)HalHandle;
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_QUERY, pSensorMode);
++    if (ret != 0) {
++        TRACE(AR0830_ERROR, "%s: query sensor mode info error!\n", __func__);
++        return RET_FAILURE;
++    }
++
++    TRACE(AR0830_INFO, "%s (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiQuerySensorIss(IsiSensorHandle_t handle,
++                                       IsiSensorModeInfoArray_t *pSensorMode)
++{
++    RESULT result = RET_SUCCESS;
++
++    TRACE(AR0830_INFO, "%s (enter) \n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++
++    result = AR0830_IsiHalQuerySensorIss(pAR0830Ctx->IsiCtx.HalHandle,
++                                         pSensorMode);
++    if (result != RET_SUCCESS)
++        TRACE(AR0830_ERROR, "%s: query sensor mode info error!\n", __func__);
++
++    TRACE(AR0830_INFO, "%s (exit)\n", __func__);
++
++    return result;
++}
++
++static RESULT AR0830_IsiGetCapsIss(IsiSensorHandle_t handle,
++                                   IsiSensorCaps_t * pIsiSensorCaps)
++{
++    RESULT result = RET_SUCCESS;
++
++    TRACE(AR0830_INFO, "%s (enter) \n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++
++    if (pIsiSensorCaps == NULL)
++        return RET_NULL_POINTER;
++
++    IsiSensorModeInfoArray_t SensorModeInfo;
++    memset(&SensorModeInfo, 0, sizeof(IsiSensorModeInfoArray_t));
++    result = AR0830_IsiQuerySensorIss(handle, &SensorModeInfo);
++    if (result != RET_SUCCESS) {
++        TRACE(AR0830_ERROR, "%s: query sensor mode info error!\n", __func__);
++        return RET_FAILURE;
++    }
++
++    pIsiSensorCaps->FieldSelection    = ISI_FIELDSEL_BOTH;
++    pIsiSensorCaps->YCSequence        = ISI_YCSEQ_YCBYCR;
++    pIsiSensorCaps->Conv422           = ISI_CONV422_NOCOSITED;
++    pIsiSensorCaps->HPol              = ISI_HPOL_REFPOS;
++    pIsiSensorCaps->VPol              = ISI_VPOL_NEG;
++    pIsiSensorCaps->Edge              = ISI_EDGE_RISING;
++    pIsiSensorCaps->supportModeNum    = SensorModeInfo.count;
++    pIsiSensorCaps->currentMode       = pAR0830Ctx->CurMode.index;
++
++    TRACE(AR0830_INFO, "%s (exit)\n", __func__);
++
++    return result;
++}
++
++static RESULT AR0830_IsiSetupSensorIss(IsiSensorHandle_t handle,
++                                       const IsiSensorCaps_t *pIsiSensorCaps )
++{
++    int ret = 0;
++    RESULT result = RET_SUCCESS;
++
++    TRACE(AR0830_INFO, "%s (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    if (pIsiSensorCaps == NULL)
++        return RET_NULL_POINTER;
++
++    if (pIsiSensorCaps->currentMode != pAR0830Ctx->CurMode.index) {
++        IsiSensorMode_t SensorMode;
++        memset(&SensorMode, 0, sizeof(IsiSensorMode_t));
++        SensorMode.index = pIsiSensorCaps->currentMode;
++        result = AR0830_IsiSetSensorModeIss(handle, &SensorMode);
++        if (result != RET_SUCCESS) {
++            TRACE(AR0830_ERROR, "%s:set sensor mode %d failed!\n",
++                  __func__, SensorMode.index);
++            return result;
++        }
++    }
++
++#ifdef SUBDEV_V4L2
++    struct v4l2_subdev_format format;
++    memset(&format, 0, sizeof(struct v4l2_subdev_format));
++    format.format.width  = pAR0830Ctx->CurMode.size.bounds_width;
++    format.format.height = pAR0830Ctx->CurMode.size.bounds_height;
++    format.which = V4L2_SUBDEV_FORMAT_ACTIVE;
++    format.pad = 0;
++    ret = ioctl(pHalCtx->sensor_fd, VIDIOC_SUBDEV_S_FMT, &format);
++    if (ret != 0){
++        TRACE(AR0830_ERROR, "%s: sensor set format error!\n", __func__);
++        return RET_FAILURE;
++    }
++#else
++    ret = ioctrl(pHalCtx->sensor_fd, VVSENSORIOC_S_INIT, NULL);
++    if (ret != 0){
++        TRACE(AR0830_ERROR, "%s: sensor init error!\n", __func__);
++        return RET_FAILURE;
++    }
++#endif
++
++    TRACE(AR0830_INFO, "%s (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiGetSensorRevisionIss(IsiSensorHandle_t handle, uint32_t *pValue)
++{
++    int ret = 0;
++
++    TRACE(AR0830_INFO, "%s (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    if (pValue == NULL)
++        return RET_NULL_POINTER;
++
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_G_CHIP_ID, pValue);
++    if (ret != 0) {
++        TRACE(AR0830_ERROR, "%s: get chip id error!\n", __func__);
++        return RET_FAILURE;
++    }
++
++    TRACE(AR0830_INFO, "%s (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiCheckSensorConnectionIss(IsiSensorHandle_t handle)
++{
++    RESULT result = RET_SUCCESS;
++
++    TRACE(AR0830_INFO, "%s (enter)\n", __func__);
++
++    uint32_t ChipId = 0;
++    result = AR0830_IsiGetSensorRevisionIss(handle, &ChipId);
++    if (result != RET_SUCCESS) {
++        TRACE(AR0830_ERROR, "%s:get sensor chip id error!\n",__func__);
++        return RET_FAILURE;
++    }
++
++    if (ChipId != 0x2770) {
++        TRACE(AR0830_ERROR,
++            "%s:ChipID=0x2770,while read sensor Id=0x%x error!\n",
++             __func__, ChipId);
++        return RET_FAILURE;
++    }
++
++    TRACE(AR0830_INFO, "%s (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiGetAeInfoIss(IsiSensorHandle_t handle,
++                                     IsiSensorAeInfo_t *pAeInfo)
++{
++    TRACE(AR0830_INFO, "%s (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++
++    if (pAeInfo == NULL)
++        return RET_NULL_POINTER;
++
++    memcpy(pAeInfo, &pAR0830Ctx->AeInfo, sizeof(IsiSensorAeInfo_t));
++
++    TRACE(AR0830_INFO, "%s (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiGetIntegrationTimeIss(IsiSensorHandle_t handle,
++                                   IsiSensorIntTime_t *pIntegrationTime)
++{
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++
++    TRACE(AR0830_INFO, "%s (enter)\n", __func__);
++
++    memcpy(pIntegrationTime, &pAR0830Ctx->IntTime, sizeof(IsiSensorIntTime_t));
++
++    TRACE(AR0830_INFO, "%s (exit)\n", __func__);
++
++    return RET_SUCCESS;
++
++}
++
++static RESULT AR0830_IsiSetIntegrationTimeIss(IsiSensorHandle_t handle,
++                                   IsiSensorIntTime_t *pIntegrationTime)
++{
++    int ret = 0;
++    uint32_t LongIntLine;
++    uint32_t IntLine;
++    uint32_t ShortIntLine;
++    uint32_t oneLineTime;
++
++    TRACE(AR0830_INFO, "%s (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    if (pIntegrationTime == NULL)
++        return RET_NULL_POINTER;
++
++    oneLineTime =  pAR0830Ctx->AeInfo.oneLineExpTime;
++    pAR0830Ctx->IntTime.expoFrmType = pIntegrationTime->expoFrmType;
++
++    switch (pIntegrationTime->expoFrmType) {
++        case ISI_EXPO_FRAME_TYPE_1FRAME:
++            IntLine = (pIntegrationTime->IntegrationTime.linearInt +
++                       (oneLineTime / 2)) / oneLineTime;
++            if (IntLine != pAR0830Ctx->IntLine) {
++                ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_EXP, &IntLine);
++                if (ret != 0) {
++                    TRACE(AR0830_ERROR,"%s:set sensor linear exp error!\n", __func__);
++                    return RET_FAILURE;
++                }
++               pAR0830Ctx->IntLine = IntLine;
++            }
++            TRACE(AR0830_INFO, "%s set linear exp %d \n", __func__,IntLine);
++            pAR0830Ctx->IntTime.IntegrationTime.linearInt =  IntLine * oneLineTime;
++            break;
++        case ISI_EXPO_FRAME_TYPE_2FRAMES:
++            IntLine = (pIntegrationTime->IntegrationTime.dualInt.dualIntTime +
++                       (oneLineTime / 2)) / oneLineTime;
++            if (IntLine != pAR0830Ctx->IntLine) {
++                ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_EXP, &IntLine);
++                if (ret != 0) {
++                    TRACE(AR0830_ERROR,"%s:set sensor dual exp error!\n", __func__);
++                    return RET_FAILURE;
++                }
++                pAR0830Ctx->IntLine = IntLine;
++            }
++
++            if (pAR0830Ctx->CurMode.stitching_mode != SENSOR_STITCHING_DUAL_DCG_NOWAIT) {
++                ShortIntLine = (pIntegrationTime->IntegrationTime.dualInt.dualSIntTime +
++                               (oneLineTime / 2)) / oneLineTime;
++                if (ShortIntLine != pAR0830Ctx->ShortIntLine) {
++                    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_VSEXP, &ShortIntLine);
++                    if (ret != 0) {
++                        TRACE(AR0830_ERROR,"%s:set sensor dual vsexp error!\n", __func__);
++                        return RET_FAILURE;
++                    }
++                    pAR0830Ctx->ShortIntLine = ShortIntLine;
++                }
++            } else {
++                ShortIntLine = IntLine;
++                pAR0830Ctx->ShortIntLine = ShortIntLine;
++            }
++            TRACE(AR0830_INFO, "%s set dual exp %d short_exp %d\n", __func__, IntLine, ShortIntLine);
++            pAR0830Ctx->IntTime.IntegrationTime.dualInt.dualIntTime  = IntLine * oneLineTime;
++            pAR0830Ctx->IntTime.IntegrationTime.dualInt.dualSIntTime = ShortIntLine * oneLineTime;
++            break;
++        case ISI_EXPO_FRAME_TYPE_3FRAMES:
++            if (pAR0830Ctx->CurMode.stitching_mode != SENSOR_STITCHING_DUAL_DCG_NOWAIT) {
++                LongIntLine = (pIntegrationTime->IntegrationTime.triInt.triLIntTime +
++                        (oneLineTime / 2)) / oneLineTime;
++                if (LongIntLine != pAR0830Ctx->LongIntLine) {
++                    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_LONG_EXP, &LongIntLine);
++                    if (ret != 0) {
++                        TRACE(AR0830_ERROR,"%s:set sensor tri lexp error!\n", __func__);
++                        return RET_FAILURE;
++                    }
++                    pAR0830Ctx->LongIntLine = LongIntLine;
++                }
++            } else {
++                LongIntLine = (pIntegrationTime->IntegrationTime.triInt.triIntTime +
++                       (oneLineTime / 2)) / oneLineTime;
++                pAR0830Ctx->LongIntLine = LongIntLine;
++            }
++
++            IntLine = (pIntegrationTime->IntegrationTime.triInt.triIntTime +
++                       (oneLineTime / 2)) / oneLineTime;
++            if (IntLine != pAR0830Ctx->IntLine) {
++                ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_EXP, &IntLine);
++                if (ret != 0) {
++                    TRACE(AR0830_ERROR,"%s:set sensor tri exp error!\n", __func__);
++                    return RET_FAILURE;
++                }
++                pAR0830Ctx->IntLine = IntLine;
++            }
++            
++            ShortIntLine = (pIntegrationTime->IntegrationTime.triInt.triSIntTime +
++                       (oneLineTime / 2)) / oneLineTime;
++            if (ShortIntLine != pAR0830Ctx->ShortIntLine) {
++                ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_VSEXP, &ShortIntLine);
++                if (ret != 0) {
++                    TRACE(AR0830_ERROR,"%s:set sensor tri vsexp error!\n", __func__);
++                    return RET_FAILURE;
++                }
++                pAR0830Ctx->ShortIntLine = ShortIntLine;
++            }
++            TRACE(AR0830_INFO, "%s set tri long exp %d exp %d short_exp %d\n", __func__, LongIntLine, IntLine, ShortIntLine);
++            pAR0830Ctx->IntTime.IntegrationTime.triInt.triLIntTime = LongIntLine * oneLineTime;
++            pAR0830Ctx->IntTime.IntegrationTime.triInt.triIntTime = IntLine * oneLineTime;
++            pAR0830Ctx->IntTime.IntegrationTime.triInt.triSIntTime = ShortIntLine * oneLineTime;
++            break;
++        default:
++            return RET_FAILURE;
++            break;
++    }
++    
++    TRACE(AR0830_INFO, "%s (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiGetGainIss(IsiSensorHandle_t handle, IsiSensorGain_t *pGain)
++{
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++
++    TRACE(AR0830_INFO, "%s (enter)\n", __func__);
++
++    if (pGain == NULL)
++        return RET_NULL_POINTER;
++    memcpy(pGain, &pAR0830Ctx->SensorGain, sizeof(IsiSensorGain_t));
++
++    TRACE(AR0830_INFO, "%s (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiSetGainIss(IsiSensorHandle_t handle, IsiSensorGain_t *pGain)
++{
++    int ret = 0;
++    uint32_t LongGain;
++    uint32_t Gain;
++    uint32_t ShortGain;
++
++    TRACE(AR0830_INFO, "%s (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    if (pGain == NULL)
++        return RET_NULL_POINTER;
++
++    pAR0830Ctx->SensorGain.expoFrmType = pGain->expoFrmType;
++    switch (pGain->expoFrmType) {
++        case ISI_EXPO_FRAME_TYPE_1FRAME:
++            Gain = pGain->gain.linearGainParas;
++            if (pAR0830Ctx->SensorGain.gain.linearGainParas != Gain) {
++                ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_GAIN, &Gain);
++                if (ret != 0) {
++                    TRACE(AR0830_ERROR,"%s:set sensor linear gain error!\n", __func__);
++                    return RET_FAILURE;
++                }
++            }
++            pAR0830Ctx->SensorGain.gain.linearGainParas = pGain->gain.linearGainParas;
++            TRACE(AR0830_INFO, "%s set linear gain %d\n", __func__,pGain->gain.linearGainParas);
++            break;
++        case ISI_EXPO_FRAME_TYPE_2FRAMES:
++            Gain = pGain->gain.dualGainParas.dualGain;
++            if (pAR0830Ctx->SensorGain.gain.dualGainParas.dualGain != Gain) {
++                if (pAR0830Ctx->CurMode.stitching_mode != SENSOR_STITCHING_DUAL_DCG_NOWAIT) {
++                    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_GAIN, &Gain);
++                } else {
++                    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_LONG_GAIN, &Gain);
++                }
++                if (ret != 0) {
++                    TRACE(AR0830_ERROR,"%s:set sensor dual gain error!\n", __func__);
++                    return RET_FAILURE;
++                }
++            }
++
++            ShortGain = pGain->gain.dualGainParas.dualSGain;
++            if (pAR0830Ctx->SensorGain.gain.dualGainParas.dualSGain != ShortGain) {
++                if (pAR0830Ctx->CurMode.stitching_mode != SENSOR_STITCHING_DUAL_DCG_NOWAIT) {
++                    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_VSGAIN, &ShortGain);
++                } else {
++                    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_GAIN, &ShortGain);
++                }
++                if (ret != 0) {
++                    TRACE(AR0830_ERROR,"%s:set sensor dual vs gain error!\n", __func__);
++                    return RET_FAILURE;
++                }
++            }
++            TRACE(AR0830_INFO,"%s:set gain%d short gain %d!\n", __func__,Gain,ShortGain);
++            pAR0830Ctx->SensorGain.gain.dualGainParas.dualGain = Gain;
++            pAR0830Ctx->SensorGain.gain.dualGainParas.dualSGain = ShortGain;
++            break;
++        case ISI_EXPO_FRAME_TYPE_3FRAMES:
++            LongGain = pGain->gain.triGainParas.triLGain;
++            if (pAR0830Ctx->SensorGain.gain.triGainParas.triLGain != LongGain) {
++                ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_LONG_GAIN, &LongGain);
++                if (ret != 0) {
++                    TRACE(AR0830_ERROR,"%s:set sensor tri gain error!\n", __func__);
++                    return RET_FAILURE;
++                }
++            }
++            Gain = pGain->gain.triGainParas.triGain;
++            if (pAR0830Ctx->SensorGain.gain.triGainParas.triGain != Gain) {
++                ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_GAIN, &Gain);
++                if (ret != 0) {
++                    TRACE(AR0830_ERROR,"%s:set sensor tri gain error!\n", __func__);
++                    return RET_FAILURE;
++                }
++            }
++
++            ShortGain = pGain->gain.triGainParas.triSGain;
++            if (pAR0830Ctx->SensorGain.gain.triGainParas.triSGain != ShortGain) {
++                ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_VSGAIN, &ShortGain);
++                if (ret != 0) {
++                    TRACE(AR0830_ERROR,"%s:set sensor tri vs gain error!\n", __func__);
++                    return RET_FAILURE;
++                }
++            }
++            TRACE(AR0830_INFO,"%s:set long gain %d gain%d short gain %d!\n", __func__, LongGain, Gain, ShortGain);
++            pAR0830Ctx->SensorGain.gain.triGainParas.triLGain = LongGain;
++            pAR0830Ctx->SensorGain.gain.triGainParas.triGain = Gain;
++            pAR0830Ctx->SensorGain.gain.triGainParas.triSGain = ShortGain;
++            break;
++        default:
++            return RET_FAILURE;
++            break;
++    }
++
++    TRACE(AR0830_INFO, "%s (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++
++static RESULT AR0830_IsiGetSensorFpsIss(IsiSensorHandle_t handle, uint32_t * pfps)
++{
++    TRACE(AR0830_INFO, "%s: (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++
++    if (pfps == NULL)
++        return RET_NULL_POINTER;
++
++    *pfps = pAR0830Ctx->CurMode.ae_info.cur_fps;
++
++    TRACE(AR0830_INFO, "%s: (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiSetSensorFpsIss(IsiSensorHandle_t handle, uint32_t fps)
++{
++    int ret = 0;
++
++    TRACE(AR0830_INFO, "%s: (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_FPS, &fps);
++    if (ret != 0) {
++        TRACE(AR0830_ERROR,"%s:set sensor fps error!\n", __func__);
++        return RET_FAILURE;
++    }
++    struct vvcam_mode_info_s SensorMode;
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_G_SENSOR_MODE, &SensorMode);
++    if (ret != 0) {
++        TRACE(AR0830_ERROR,"%s:get sensor mode error!\n", __func__);
++        return RET_FAILURE;
++    }
++    memcpy(&pAR0830Ctx->CurMode, &SensorMode, sizeof(struct vvcam_mode_info_s));
++    AR0830_UpdateIsiAEInfo(handle);
++
++    TRACE(AR0830_INFO, "%s: (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++static RESULT AR0830_IsiSetSensorAfpsLimitsIss(IsiSensorHandle_t handle, uint32_t minAfps)
++{
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++
++    TRACE(AR0830_INFO, "%s: (enter)\n", __func__);
++
++    if ((minAfps > pAR0830Ctx->CurMode.ae_info.max_fps) ||
++        (minAfps < pAR0830Ctx->CurMode.ae_info.min_fps))
++        return RET_FAILURE;
++    pAR0830Ctx->minAfps = minAfps;
++    pAR0830Ctx->CurMode.ae_info.min_afps = minAfps;
++
++    TRACE(AR0830_INFO, "%s: (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiGetSensorIspStatusIss(IsiSensorHandle_t handle,
++                               IsiSensorIspStatus_t *pSensorIspStatus)
++{
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++
++    TRACE(AR0830_INFO, "%s: (enter)\n", __func__);
++
++    if (pAR0830Ctx->CurMode.hdr_mode == SENSOR_MODE_HDR_NATIVE) {
++        pSensorIspStatus->useSensorAWB = true;
++        pSensorIspStatus->useSensorBLC = true;
++    } else {
++        pSensorIspStatus->useSensorAWB = false;
++        pSensorIspStatus->useSensorBLC = false;
++    }
++
++    TRACE(AR0830_INFO, "%s: (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++#ifndef ISI_LITE
++static RESULT AR0830_IsiSensorSetWBIss(IsiSensorHandle_t handle, IsiSensorWB_t *pWb)
++{
++    int32_t ret = 0;
++
++    TRACE(AR0830_INFO, "%s: (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    if (pWb == NULL)
++        return RET_NULL_POINTER;
++
++    struct sensor_white_balance_s SensorWb;
++    SensorWb.r_gain = pWb->r_gain;
++    SensorWb.gr_gain = pWb->gr_gain;
++    SensorWb.gb_gain = pWb->gb_gain;
++    SensorWb.b_gain = pWb->b_gain;
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_WB, &SensorWb);
++    if (ret != 0) {
++        TRACE(AR0830_ERROR, "%s: set wb error\n", __func__);
++        return RET_FAILURE;
++    }
++
++    TRACE(AR0830_INFO, "%s: (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiSetTestPatternIss(IsiSensorHandle_t handle,
++                                       IsiSensorTpgMode_e  tpgMode)
++{
++    int32_t ret = 0;
++
++    TRACE( AR0830_INFO, "%s (enter)\n", __func__);
++
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++
++    struct sensor_test_pattern_s TestPattern;
++    if (tpgMode == ISI_TPG_DISABLE) {
++        TestPattern.enable = 0;
++        TestPattern.pattern = 0;
++    } else {
++        TestPattern.enable = 1;
++        TestPattern.pattern = (uint32_t)tpgMode - 1;
++    }
++
++    ret = ioctl(pHalCtx->sensor_fd, VVSENSORIOC_S_TEST_PATTERN, &TestPattern);
++    if (ret != 0)
++    {
++        TRACE(AR0830_ERROR, "%s: set test pattern %d error\n", __func__, tpgMode);
++        return RET_FAILURE;
++    }
++
++    TRACE(AR0830_INFO, "%s: test pattern enable[%d] mode[%d]\n", __func__, TestPattern.enable, TestPattern.pattern);
++
++    TRACE(AR0830_INFO, "%s: (exit)\n", __func__);
++
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiFocusSetupIss(IsiSensorHandle_t handle)
++{
++    TRACE( AR0830_INFO, "%s (enter)\n", __func__);
++    
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    HalContext_t *pHalCtx = (HalContext_t *) pAR0830Ctx->IsiCtx.HalHandle;
++    vvcam_lens_t pfocus_lens;
++
++    if (ioctl(pHalCtx->sensor_fd, VVSENSORIOC_G_LENS, &pfocus_lens) < 0) {
++        TRACE(AR0830_ERROR, "%s  sensor do not have focus-lens \n", __func__);
++        return RET_NOTSUPP;
++    }
++
++    if (pAR0830Ctx->motor_fd <= 0) {
++        pAR0830Ctx->motor_fd = OpenMotorDevice(&pfocus_lens);
++        if (pAR0830Ctx->motor_fd < 0) {
++            TRACE(AR0830_ERROR, "%s open sensor focus-lens fail\n", __func__);
++            return RET_FAILURE;
++        }
++    } else {
++        TRACE(AR0830_INFO, "%s sensor focus-lens already open\n", __func__);
++    }
++
++    TRACE(AR0830_INFO, "%s: (exit)\n", __func__);
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiFocusReleaseIss(IsiSensorHandle_t handle)
++{
++    TRACE( AR0830_INFO, "%s (enter)\n", __func__);
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++
++    if (pAR0830Ctx->motor_fd <= 0) {
++        return RET_NOTSUPP;
++    }
++
++    if (close(pAR0830Ctx->motor_fd) < 0) {
++        TRACE(AR0830_ERROR,"%s close motor device failed\n", __func__);
++        return RET_FAILURE;
++    }
++
++    TRACE(AR0830_INFO, "%s: (exit)\n", __func__);
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiFocusGetIss(IsiSensorHandle_t handle, IsiFocusPos_t *pPos)
++{
++    TRACE( AR0830_INFO, "%s (enter)\n", __func__);
++
++    struct v4l2_control ctrl;
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    
++    if (pAR0830Ctx->motor_fd <= 0) {
++        return RET_NOTSUPP;
++    }
++
++    memset(&ctrl, 0, sizeof(ctrl));
++    if (pAR0830Ctx->focus_mode & (1 << (pPos->mode))) {
++        if (pPos->mode == ISI_FOUCUS_MODE_ABSOLUTE) {
++            ctrl.id = V4L2_CID_FOCUS_ABSOLUTE;
++        } else if (pPos->mode == ISI_FOUCUS_MODE_RELATIVE) {
++            ctrl.id = V4L2_CID_FOCUS_RELATIVE;
++        }
++    } else {
++        TRACE(AR0830_ERROR, "%s invalid Focus mode %d\n", __func__, pPos->mode);
++        return RET_FAILURE;
++    }
++
++    if (ioctl(pAR0830Ctx->motor_fd, VIDIOC_G_CTRL, &ctrl) < 0) {
++        TRACE(AR0830_ERROR, "%s get moto pos failed\n", __func__);
++        return RET_FAILURE;
++    }
++
++    pPos->Pos = ctrl.value;
++    TRACE(AR0830_INFO, "%s: (exit)\n", __func__);
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiFocusSetIss(IsiSensorHandle_t handle, IsiFocusPos_t *pPos)
++{
++    TRACE( AR0830_INFO, "%s (enter)\n", __func__);
++
++    struct v4l2_control ctrl;
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++
++    if (pAR0830Ctx->motor_fd <= 0) {
++        return RET_NOTSUPP;
++    }
++
++    memset(&ctrl, 0, sizeof(ctrl));
++    if (pAR0830Ctx->focus_mode & (1 << (pPos->mode))) {
++        if (pPos->mode == ISI_FOUCUS_MODE_ABSOLUTE) {
++            ctrl.id = V4L2_CID_FOCUS_ABSOLUTE;
++            ctrl.value = pPos->Pos;
++        } else if (pPos->mode == ISI_FOUCUS_MODE_RELATIVE) {
++            ctrl.id = V4L2_CID_FOCUS_RELATIVE;
++            ctrl.value = pPos->Pos;
++        }
++    } else {
++        TRACE(AR0830_ERROR, "%s invalid Focus mode %d\n", __func__, pPos->mode);
++        return RET_FAILURE;
++    }
++
++    if (ioctl(pAR0830Ctx->motor_fd, VIDIOC_S_CTRL, &ctrl) < 0) {
++        TRACE(AR0830_ERROR, "%s set moto pos failed\n", __func__);
++        return RET_FAILURE;
++    }
++
++    TRACE(AR0830_INFO, "%s: (exit)\n", __func__);
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiGetFocusCalibrateIss(IsiSensorHandle_t handle, IsiFoucsCalibAttr_t *pFocusCalib)
++{
++    TRACE( AR0830_INFO, "%s (enter)\n", __func__);
++    struct v4l2_queryctrl qctrl;
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++    RESULT result = RET_SUCCESS;
++
++    if (pAR0830Ctx->motor_fd <= 0) {
++        return RET_NOTSUPP;
++    }
++
++    memset(&qctrl, 0, sizeof(qctrl));
++    qctrl.id = V4L2_CID_FOCUS_ABSOLUTE;
++    if (ioctl(pAR0830Ctx->motor_fd, VIDIOC_QUERYCTRL, &qctrl) >= 0) {
++            pAR0830Ctx->focus_mode |= 1 << ISI_FOUCUS_MODE_ABSOLUTE;
++            pFocusCalib->minPos = qctrl.minimum;
++            pFocusCalib->maxPos = qctrl.maximum;
++            pFocusCalib->minStep = qctrl.step;
++    } else {
++        qctrl.id = V4L2_CID_FOCUS_RELATIVE;
++        if (ioctl(pAR0830Ctx->motor_fd, VIDIOC_QUERYCTRL, &qctrl) >= 0) {
++                pAR0830Ctx->focus_mode |= 1 << ISI_FOUCUS_MODE_RELATIVE;
++                pFocusCalib->minPos = qctrl.minimum;
++                pFocusCalib->maxPos = qctrl.maximum;
++                pFocusCalib->minStep = qctrl.step;
++        } else {
++            result = RET_FAILURE;
++        }
++    }
++
++    TRACE(AR0830_INFO, "%s: (exit)\n", __func__);
++    return result;
++}
++
++static RESULT AR0830_IsiGetAeStartExposureIs(IsiSensorHandle_t handle, uint64_t *pExposure)
++{
++    TRACE( AR0830_INFO, "%s (enter)\n", __func__);
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++
++    if (pAR0830Ctx->AEStartExposure == 0) {
++        pAR0830Ctx->AEStartExposure =
++            (uint64_t)pAR0830Ctx->CurMode.ae_info.start_exposure *
++            pAR0830Ctx->CurMode.ae_info.one_line_exp_time_ns / 1000;
++           
++    }
++    *pExposure =  pAR0830Ctx->AEStartExposure;
++    TRACE(AR0830_INFO, "%s:get start exposure %d\n", __func__, pAR0830Ctx->AEStartExposure);
++
++    TRACE(AR0830_INFO, "%s: (exit)\n", __func__);
++    return RET_SUCCESS;
++}
++
++static RESULT AR0830_IsiSetAeStartExposureIs(IsiSensorHandle_t handle, uint64_t exposure)
++{
++    TRACE( AR0830_INFO, "%s (enter)\n", __func__);
++    AR0830_Context_t *pAR0830Ctx = (AR0830_Context_t *) handle;
++
++    pAR0830Ctx->AEStartExposure = exposure;
++    TRACE(AR0830_INFO, "set start exposure %d\n", __func__,pAR0830Ctx->AEStartExposure);
++    TRACE(AR0830_INFO, "%s: (exit)\n", __func__);
++    return RET_SUCCESS;
++}
++#endif
++
++RESULT AR0830_IsiGetSensorIss(IsiSensor_t *pIsiSensor)
++{
++    TRACE( AR0830_INFO, "%s (enter)\n", __func__);
++
++    if (pIsiSensor == NULL)
++        return RET_NULL_POINTER;
++     pIsiSensor->pszName                         = SensorName;
++     pIsiSensor->pIsiSensorSetPowerIss           = AR0830_IsiSensorSetPowerIss;
++     pIsiSensor->pIsiCreateSensorIss             = AR0830_IsiCreateSensorIss;
++     pIsiSensor->pIsiReleaseSensorIss            = AR0830_IsiReleaseSensorIss;
++     pIsiSensor->pIsiRegisterReadIss             = AR0830_IsiRegisterReadIss;
++     pIsiSensor->pIsiRegisterWriteIss            = AR0830_IsiRegisterWriteIss;
++     pIsiSensor->pIsiGetSensorModeIss            = AR0830_IsiGetSensorModeIss;
++     pIsiSensor->pIsiSetSensorModeIss            = AR0830_IsiSetSensorModeIss;
++     pIsiSensor->pIsiQuerySensorIss              = AR0830_IsiQuerySensorIss;
++     pIsiSensor->pIsiGetCapsIss                  = AR0830_IsiGetCapsIss;
++     pIsiSensor->pIsiSetupSensorIss              = AR0830_IsiSetupSensorIss;
++     pIsiSensor->pIsiGetSensorRevisionIss        = AR0830_IsiGetSensorRevisionIss;
++     pIsiSensor->pIsiCheckSensorConnectionIss    = AR0830_IsiCheckSensorConnectionIss;
++     pIsiSensor->pIsiSensorSetStreamingIss       = AR0830_IsiSensorSetStreamingIss;
++     pIsiSensor->pIsiGetAeInfoIss                = AR0830_IsiGetAeInfoIss;
++     pIsiSensor->pIsiGetIntegrationTimeIss       = AR0830_IsiGetIntegrationTimeIss;
++     pIsiSensor->pIsiSetIntegrationTimeIss       = AR0830_IsiSetIntegrationTimeIss;
++     pIsiSensor->pIsiGetGainIss                  = AR0830_IsiGetGainIss;
++     pIsiSensor->pIsiSetGainIss                  = AR0830_IsiSetGainIss;
++     pIsiSensor->pIsiGetSensorFpsIss             = AR0830_IsiGetSensorFpsIss;
++     pIsiSensor->pIsiSetSensorFpsIss             = AR0830_IsiSetSensorFpsIss;
++     pIsiSensor->pIsiSetSensorAfpsLimitsIss      = AR0830_IsiSetSensorAfpsLimitsIss;
++     pIsiSensor->pIsiGetSensorIspStatusIss       = AR0830_IsiGetSensorIspStatusIss;
++#ifndef ISI_LITE
++    pIsiSensor->pIsiSensorSetWBIss               = AR0830_IsiSensorSetWBIss;
++    pIsiSensor->pIsiActivateTestPatternIss       = AR0830_IsiSetTestPatternIss;
++    pIsiSensor->pIsiFocusSetupIss                = AR0830_IsiFocusSetupIss;
++    pIsiSensor->pIsiFocusReleaseIss              = AR0830_IsiFocusReleaseIss;
++    pIsiSensor->pIsiFocusSetIss                  = AR0830_IsiFocusSetIss;
++    pIsiSensor->pIsiFocusGetIss                  = AR0830_IsiFocusGetIss;
++    pIsiSensor->pIsiGetFocusCalibrateIss         = AR0830_IsiGetFocusCalibrateIss;
++    pIsiSensor->pIsiSetAeStartExposureIss        = AR0830_IsiSetAeStartExposureIs;
++    pIsiSensor->pIsiGetAeStartExposureIss        = AR0830_IsiGetAeStartExposureIs;
++#endif
++    TRACE( AR0830_INFO, "%s (exit)\n", __func__);
++    return RET_SUCCESS;
++}
++
++/*****************************************************************************
++* each sensor driver need declare this struct for isi load
++*****************************************************************************/
++IsiCamDrvConfig_t IsiCamDrvConfig = {
++    .CameraDriverID = 0x2770,
++    .pIsiHalQuerySensor = AR0830_IsiHalQuerySensorIss,
++    .pfIsiGetSensorIss = AR0830_IsiGetSensorIss,
++};
+diff --git a/units/isi/drv/AR0830/source/AR0830_mipi4lane_4k_init.txt b/units/isi/drv/AR0830/source/AR0830_mipi4lane_4k_init.txt
+new file mode 100644
+index 0000000..ecf02e2
+--- /dev/null
++++ b/units/isi/drv/AR0830/source/AR0830_mipi4lane_4k_init.txt
+@@ -0,0 +1,308 @@
++0x3042 0x1004
++0x30D2 0x0120
++0x30D4 0x0000
++0x3090 0x0000
++0x30FC 0x0060
++0x30FE 0x0060
++0x31E0 0x0781
++0x3180 0x9434
++0x317C 0xEFF4
++0x30EE 0x613E
++0x3F2C 0x4428
++0x3D00 0x0446
++0x3D02 0x4C66
++0x3D04 0xFFFF
++0x3D06 0xFFFF
++0x3D08 0x5E40
++0x3D0A 0x1146
++0x3D0C 0x5D41
++0x3D0E 0x1088
++0x3D10 0x8342
++0x3D12 0x00C0
++0x3D14 0x5580
++0x3D16 0x5B83
++0x3D18 0x6084
++0x3D1A 0x5A8D
++0x3D1C 0x00C0
++0x3D1E 0x8342
++0x3D20 0x925A
++0x3D22 0x8664
++0x3D24 0x1030
++0x3D26 0x801C
++0x3D28 0x00A0
++0x3D2A 0x56B0
++0x3D2C 0x5788
++0x3D2E 0x5150
++0x3D30 0x824D
++0x3D32 0x8D58
++0x3D34 0x58D2
++0x3D36 0x438A
++0x3D38 0x4592
++0x3D3A 0x458A
++0x3D3C 0x4389
++0x3D3E 0x51FF
++0x3D40 0x8451
++0x3D42 0x8410
++0x3D44 0x0C88
++0x3D46 0x5959
++0x3D48 0x8A5F
++0x3D4A 0xDA42
++0x3D4C 0x9361
++0x3D4E 0x8262
++0x3D50 0x8342
++0x3D52 0x8010
++0x3D54 0xC041
++0x3D56 0x64FF
++0x3D58 0xFFB7
++0x3D5A 0x4081
++0x3D5C 0x4080
++0x3D5E 0x4180
++0x3D60 0x4280
++0x3D62 0x438D
++0x3D64 0x44BA
++0x3D66 0x4488
++0x3D68 0x4380
++0x3D6A 0x4241
++0x3D6C 0x8140
++0x3D6E 0x8240
++0x3D70 0x8041
++0x3D72 0x8042
++0x3D74 0x8043
++0x3D76 0x8D44
++0x3D78 0xBA44
++0x3D7A 0x875E
++0x3D7C 0x4354
++0x3D7E 0x4241
++0x3D80 0x8140
++0x3D82 0x8120
++0x3D84 0x2881
++0x3D86 0x6026
++0x3D88 0x8055
++0x3D8A 0x8070
++0x3D8C 0x8040
++0x3D8E 0x4C81
++0x3D90 0x45C3
++0x3D92 0x4581
++0x3D94 0x4C40
++0x3D96 0x8070
++0x3D98 0x8040
++0x3D9A 0x4C85
++0x3D9C 0x6CA8
++0x3D9E 0x6C8C
++0x3DA0 0x000E
++0x3DA2 0xBE44
++0x3DA4 0x8844
++0x3DA6 0xBC78
++0x3DA8 0x0900
++0x3DAA 0x8904
++0x3DAC 0x8080
++0x3DAE 0x0240
++0x3DB0 0x8609
++0x3DB2 0x008E
++0x3DB4 0x0900
++0x3DB6 0x8002
++0x3DB8 0x4080
++0x3DBA 0x0480
++0x3DBC 0x887C
++0x3DBE 0xAA86
++0x3DC0 0x0900
++0x3DC2 0x877A
++0x3DC4 0x000E
++0x3DC6 0xC379
++0x3DC8 0x4C40
++0x3DCA 0xBF70
++0x3DCC 0x5E40
++0x3DCE 0x114E
++0x3DD0 0x5D41
++0x3DD2 0x5383
++0x3DD4 0x4200
++0x3DD6 0xC055
++0x3DD8 0xA400
++0x3DDA 0xC083
++0x3DDC 0x4288
++0x3DDE 0x6083
++0x3DE0 0x5B80
++0x3DE2 0x5A64
++0x3DE4 0x1030
++0x3DE6 0x801C
++0x3DE8 0x00A5
++0x3DEA 0x5697
++0x3DEC 0x57A5
++0x3DEE 0x5180
++0x3DF0 0x505A
++0x3DF2 0x814D
++0x3DF4 0x8358
++0x3DF6 0x8058
++0x3DF8 0xA943
++0x3DFA 0x8345
++0x3DFC 0xB045
++0x3DFE 0x8343
++0x3E00 0xA351
++0x3E02 0xE251
++0x3E04 0x8C59
++0x3E06 0x8059
++0x3E08 0x8A5F
++0x3E0A 0xEC7C
++0x3E0C 0xCC84
++0x3E0E 0x6182
++0x3E10 0x6283
++0x3E12 0x4283
++0x3E14 0x10CC
++0x3E16 0x6496
++0x3E18 0x4281
++0x3E1A 0x41BB
++0x3E1C 0x4082
++0x3E1E 0x407E
++0x3E20 0xCC41
++0x3E22 0x8042
++0x3E24 0x8043
++0x3E26 0x8300
++0x3E28 0xC088
++0x3E2A 0x44BA
++0x3E2C 0x4488
++0x3E2E 0x00C8
++0x3E30 0x8042
++0x3E32 0x4181
++0x3E34 0x4082
++0x3E36 0x4080
++0x3E38 0x4180
++0x3E3A 0x4280
++0x3E3C 0x4383
++0x3E3E 0x00C0
++0x3E40 0x8844
++0x3E42 0xBA44
++0x3E44 0x8800
++0x3E46 0xC880
++0x3E48 0x4241
++0x3E4A 0x8240
++0x3E4C 0x8140
++0x3E4E 0x8041
++0x3E50 0x8042
++0x3E52 0x8043
++0x3E54 0x8300
++0x3E56 0xC088
++0x3E58 0x44BA
++0x3E5A 0x4488
++0x3E5C 0x00C8
++0x3E5E 0x8042
++0x3E60 0x4181
++0x3E62 0x4082
++0x3E64 0x4080
++0x3E66 0x4180
++0x3E68 0x4280
++0x3E6A 0x4383
++0x3E6C 0x00C0
++0x3E6E 0x8844
++0x3E70 0xBA44
++0x3E72 0x8800
++0x3E74 0xC880
++0x3E76 0x4241
++0x3E78 0x8140
++0x3E7A 0x9F5E
++0x3E7C 0x8A54
++0x3E7E 0x8620
++0x3E80 0x2881
++0x3E82 0x6026
++0x3E84 0x8055
++0x3E86 0x8070
++0x3E88 0x0000
++0x3E8A 0x0000
++0x3E8C 0x0000
++0x3E8E 0x0000
++0x3E90 0x0000
++0x3E92 0x0000
++0x3E94 0x0000
++0x3E96 0x0000
++0x3E98 0x0000
++0x3E9A 0x0000
++0x3E9C 0x0000
++0x3E9E 0x0000
++0x3EA0 0x0000
++0x3EA2 0x0000
++0x3EA4 0x0000
++0x3EA6 0x0000
++0x3EA8 0x0000
++0x3EAA 0x0000
++0x3EAC 0x0000
++0x3EAE 0x0000
++0x3EB0 0x0000
++0x3EB2 0x0000
++0x3EB4 0x0000
++0x3EB6 0x004D
++0x3EBC 0xAA06
++0x3EC0 0x2E02
++0x3EC2 0x7700
++0x3EC4 0x1C08
++0x3EC6 0xEA44
++0x3EC8 0x0F0F
++0x3ECA 0x0F4A
++0x3ECC 0x0706
++0x3ECE 0x443B
++0x3ED0 0x12F0
++0x3ED2 0x0039
++0x3ED4 0x862F
++0x3ED6 0x4080
++0x3ED8 0x0523
++0x3EDA 0xF8AA
++0x3EDC 0x5078
++0x3EDE 0x5005
++0x316A 0x8200
++0x316E 0x8200
++0x316C 0x8200
++0x3EF0 0x414D
++0x3EF2 0x0101
++0x3EF6 0x0307
++0x3EFA 0x0F0F
++0x3EFC 0x0F0F
++0x3EFE 0x0F0F
++0x31B0 0x004D
++0x31B2 0x0028
++0x31B4 0x230E
++0x31B6 0x1348
++0x31B8 0x1C12
++0x31BA 0x185B
++0x31BC 0x8509
++0x0300 0x0004
++0x0302 0x0001
++0x0304 0x0505
++0x0306 0xB7B7
++0x0308 0x000A
++0x030A 0x0001
++0x0112 0x0A0A
++0x3016 0x0101
++0x0344 0x00C8
++0x0348 0x0FC7
++0x0346 0x01F0
++0x034A 0x0A5D
++0x034C 0x0780
++0x034E 0x0438
++0x3040 0x0043
++0x3172 0x0206
++0x317A 0x516E
++0x3F3C 0x0003
++0x0400 0x0001
++0x0404 0x0020
++0x0342 0x1230
++0x0340 0x0C4E
++0x0202 0x0C4E
++0x30FE 0x0060
++0x31E0 0x0781
++0x3F00 0x004F
++0x3F02 0x0125
++0x3F04 0x0020
++0x3F06 0x0040
++0x3F08 0x0070
++0x3F0A 0x0101
++0x3F0C 0x0302
++0x3F1E 0x0022
++0x3F1A 0x01FF
++0x3F14 0x0101
++0x3F44 0x0707
++0x3F18 0x011E
++0x3F12 0x0303
++0x3F42 0x1511
++0x3F16 0x011E
++0x3F10 0x0505
++0x3F40 0x1511
++0x3F3C 0x0003
++0x301A 0x021C
+\ No newline at end of file
+-- 
+2.43.0
+

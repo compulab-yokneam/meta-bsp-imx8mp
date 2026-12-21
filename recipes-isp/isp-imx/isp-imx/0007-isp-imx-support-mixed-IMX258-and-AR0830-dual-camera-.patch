@@ -1,0 +1,126 @@
+From 1b15db8ab9cce32b30e84ce726542b5008df6e54 Mon Sep 17 00:00:00 2001
+From: Valentin Raevsky <valentin@compulab.co.il>
+Date: Mon, 21 Dec 2026 11:56:00 +0000
+Subject: [PATCH] isp-imx: support mixed IMX258 and AR0830 dual-camera capture
+
+Add configurations for IMX258 on CSI1 with AR0830 on CSI2 and the reverse
+connector order. Also provide automatic connector selection from csi_id
+and select the mixed configuration in start_isp.sh when both sensors are
+present.
+
+Write both sensor entry files and launch isp_media_server DUAL_CAMERA,
+using IMX258 mode 0 (1080p30) and AR0830 mode 0 (4K). Validate the requested
+sensor assignments before starting the server and document the commands.
+
+Validation: shell syntax and whitespace checks passed, along with 81
+simulated startup checks covering both connector orders, automatic
+selection, invalid layouts and existing sensor configurations. Hardware
+streaming remains untested.
+
+Upstream-Status: Pending
+
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+---
+ imx/README.ar0830.md | 18 ++++++++++++++++--
+ imx/run.sh           | 26 ++++++++++++++++++++++++++
+ imx/start_isp.sh     |  7 +++++++
+ 3 files changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/imx/README.ar0830.md b/imx/README.ar0830.md
+index 782a04a..ee593ad 100644
+--- a/imx/README.ar0830.md
++++ b/imx/README.ar0830.md
+@@ -17,6 +17,15 @@ the existing ISP service before starting one of these configurations:
+ # Two AR0830 sensors, one on each connector:
+ ./run.sh -c dual_ar0830_4k -lm
+ 
++# IMX258 on CSI1 and AR0830 on CSI2:
++./run.sh -c dual_csi1_imx258_csi2_ar0830 -lm
++
++# AR0830 on CSI1 and IMX258 on CSI2:
++./run.sh -c dual_csi1_ar0830_csi2_imx258 -lm
++
++# Detect either mixed connector order from the device tree:
++./run.sh -c dual_imx258_ar0830 -lm
++
+ # One AR0830, with its connector selected from the device tree:
+ ./run.sh -c ar0830_4k -lm
+ ```
+@@ -35,5 +44,10 @@ entry files, and starts `isp_media_server DUAL_CAMERA`. Single mode generates
+ only the selected entry and starts `CAMERA0` or `CAMERA1`.
+ 
+ `start_isp.sh` automatically selects `ar0830_4k` for one AR0830 or
+-`dual_ar0830_4k` for two. Dual 4K streaming throughput must be validated on
+-the target hardware.
++`dual_ar0830_4k` for two. With one IMX258 and one AR0830 it selects
++`dual_imx258_ar0830` and maps each sensor to its device-tree `csi_id`.
++The mixed configurations select IMX258 mode 0 (1080p30) and AR0830 mode 0
++(4K), write the corresponding `Sensor0_Entry.cfg` and `Sensor1_Entry.cfg`,
++and launch `./isp_media_server DUAL_CAMERA`. The explicit connector variants
++reject a sensor on the wrong connector. Mixed and dual 4K streaming throughput
++must be validated on the target hardware.
+diff --git a/imx/run.sh b/imx/run.sh
+index 978ea9d..0fbc91f 100755
+--- a/imx/run.sh
++++ b/imx/run.sh
+@@ -41,6 +41,9 @@ USAGE+="\tar0830_4k             - single ar0830 camera on MIPI-CSI1/2, 3840x2160
+ USAGE+="\tar0830_4k_csi1        - ar0830 on MIPI-CSI1 only, 3840x2160\n"
+ USAGE+="\tar0830_4k_csi2        - ar0830 on MIPI-CSI2 only, 3840x2160\n"
+ USAGE+="\tdual_ar0830_4k        - two ar0830 cameras on MIPI-CSI1/2, 3840x2160\n"
++USAGE+="\tdual_imx258_ar0830    - imx258 1080p30 and ar0830 4K, connector order from csi_id\n"
++USAGE+="\tdual_csi1_imx258_csi2_ar0830 - imx258 on CSI1 and ar0830 on CSI2\n"
++USAGE+="\tdual_csi1_ar0830_csi2_imx258 - ar0830 on CSI1 and imx258 on CSI2\n"
+ 
+ USAGE+="\timx219_1080p30         - single imx219 camera on MIPI-CSI1/2, 1920x1080, 30 fps\n"
+ USAGE+="\tov5647_1080p30         - single ov5647 camera on MIPI-CSI1/2, 1920x1080, 30 fps\n"
+@@ -502,6 +505,29 @@ case "$ISP_CONFIG" in
+ 			write_sensor_cfg_file "$SENSOR_CFG_FILE" \
+ 				"imx258" "imx258.drv" "IMX258_MODES.txt" "0"
+ 			;;
++		dual_imx258_ar0830 | dual_csi1_imx258_csi2_ar0830 | dual_csi1_ar0830_csi2_imx258 )
++			MODULES=("imx258" "ar0830" "${MODULES[@]}")
++			case "$ISP_CONFIG" in
++				dual_imx258_ar0830 )
++					select_sensor_camera "sony,imx258"
++					case "$RUN_OPTION" in
++						CAMERA0 ) IMX258_CSI="0"; AR0830_CSI="1" ;;
++						CAMERA1 ) IMX258_CSI="1"; AR0830_CSI="0" ;;
++					esac
++					;;
++				dual_csi1_imx258_csi2_ar0830 ) IMX258_CSI="0"; AR0830_CSI="1" ;;
++				dual_csi1_ar0830_csi2_imx258 ) IMX258_CSI="1"; AR0830_CSI="0" ;;
++			esac
++			# Explicit IDs also verify that both requested sensors exist.
++			select_sensor_camera "sony,imx258" "$IMX258_CSI"
++			IMX258_SENSOR_CFG_FILE="$SENSOR_CFG_FILE"
++			select_sensor_camera "onsemi,ar0830" "$AR0830_CSI"
++			RUN_OPTION="DUAL_CAMERA"
++			write_sensor_cfg_file "$IMX258_SENSOR_CFG_FILE" \
++				"imx258" "imx258.drv" "IMX258_MODES.txt" "0"
++			write_sensor_cfg_file "$SENSOR_CFG_FILE" \
++				"ar0830" "ar0830.drv" "AR0830_MODES.txt" "0"
++			;;
+ 		ar0830_4k | ar0830_4k_csi1 | ar0830_4k_csi2 )
+ 			MODULES=("ar0830" "${MODULES[@]}")
+ 			case "$ISP_CONFIG" in
+diff --git a/imx/start_isp.sh b/imx/start_isp.sh
+index b1738e3..d8606b5 100755
+--- a/imx/start_isp.sh
++++ b/imx/start_isp.sh
+@@ -103,6 +103,13 @@ elif [ $NR_DEVICE_TREE_OV5647 -eq 1 ] && \
+ 	cd $RUNTIME_DIR
+ 	exec ./run.sh -c dual_ov5647_imx258_1080p30 -lm
+ 
++elif [ $NR_DEVICE_TREE_IMX258 -eq 1 ] && \
++	[ $NR_DEVICE_TREE_AR0830 -eq 1 ]; then
++
++	echo "Starting isp_media_server for IMX258 and AR0830"
++	cd $RUNTIME_DIR
++	exec ./run.sh -c dual_imx258_ar0830 -lm
++
+ elif [ $NR_DEVICE_TREE_IMX219 -eq 1 ]; then
+ 
+ 	echo "Starting isp_media_server for Single imx219"
+-- 
+2.43.0
+
