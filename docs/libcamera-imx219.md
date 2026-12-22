@@ -8,7 +8,7 @@ been validated on hardware.
 
 ## Build
 
-In `conf/local.conf`, enable the common configuration for both sensors:
+In `conf/local.conf`, enable the common sensor configuration:
 
 ```bitbake
 require conf/distro/include/compulab-libcamera-imx.inc
@@ -16,7 +16,7 @@ require conf/distro/include/compulab-libcamera-imx.inc
 
 The common include enables the libcamera stack and FCQueue backport, selects
 the in-tree kernel fragment through the `libcamera-imx` distro feature, and
-installs `kernel-modules`, which contains both upstream sensor drivers. The existing
+installs `kernel-modules`, which contains the in-tree sensor drivers. The existing
 `libcamera-imx-config` package supplies the shared VVCAM blacklists and
 ISP-service condition based on `/chosen/compulab,libcamera`.
 
@@ -40,7 +40,7 @@ which depmod prefers over the upstream driver in `kernel/drivers/media/i2c/`.
 This BSP bundles upstream modules in `kernel-modules`, while VVCAM supplies a
 separate IMX219 package. For this opt-in build, the VVCAM recipe omits its IMX219
 module at install time, leaving the upstream driver as the sole implementation.
-Other VVCAM sensors remain packaged.
+The conflicting VVCAM IMX258 module is also omitted; other sensors remain packaged.
 Builds without the `libcamera-imx` distro feature retain the vendor IMX219 module.
 
 Check the selected module after deploying the matching kernel and modules:
@@ -139,15 +139,15 @@ The common include appends `libcamera-imx` to `DISTRO_FEATURES`.
 `libcamera-imx.config` to `KERNEL_FEATURES`. The `kernel-yocto` class finds it
 under `${S}/arch/arm64/configs` and merges it with the board defconfig during
 kernel configuration. It enables the media controller, subdevice API, CSIS,
-rkisp1, DW100, IMX477 and IMX219 support.
+rkisp1, DW100, IMX219, IMX258 and IMX477 support.
 
 The distro feature selects the kernel fragment and, for libcamera 0.6.0,
 the recipe-local pipelines, GStreamer option and FCQueue patch. The common
 include pins that version and installs the runtime packages. The VVCAM
-bbappend uses the feature to omit its conflicting IMX219 module.
+bbappend uses the feature to omit its conflicting IMX219 and IMX258 modules.
 Device-tree deployment is selected unconditionally by the MCM-iMX8Pv2 machine
 payload, independently of distro features. That payload always includes the
-shared base and all four sensor overlays.
+shared base and all six sensor overlays.
 
 Validation against published revision `459043186565` passed with
 `bitbake -c kernel_configcheck virtual/kernel` (660 tasks). The configuration
@@ -205,7 +205,7 @@ pass. CSI2 hardware capture and concurrent streaming remain unvalidated.
 ## Machine device-tree payload
 
 `conf/machine/include/machine-payload/mcm-imx8pv2.inc` unconditionally lists
-`mcm-imx8pv2-libcamera-base.dtb` and all four IMX219/IMX477 CSI1/CSI2 DTBOs.
+`mcm-imx8pv2-libcamera-base.dtb` and all six IMX219/IMX258/IMX477 CSI1/CSI2 DTBOs.
 `mcm-imx8pv2.conf` selects that payload through `KERNEL_DEVICETREE`; grouped
 machine payloads reuse the same list. The distro include does not append
 device-tree filenames. The `libcamera-imx` distro feature still controls
@@ -221,5 +221,5 @@ and image contents stay in distro/image scope rather than a recipe datastore.
 selection, GStreamer option and FCQueue patch. These settings apply only when
 `DISTRO_FEATURES` contains `libcamera-imx`; otherwise the original recipe
 settings are retained. The VVCAM bbappend independently uses the same feature
-to omit its conflicting IMX219 module. Device-tree outputs remain controlled
-unconditionally by the machine payload.
+to omit its conflicting IMX219 and IMX258 modules. Device-tree outputs remain
+controlled unconditionally by the machine payload.

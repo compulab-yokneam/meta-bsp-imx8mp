@@ -1,0 +1,114 @@
+# MCM-iMX8Pv2 IMX258 with libcamera
+
+IMX258 uses the EB-EVCAMIQL adapter, the in-tree IMX258 driver, mainline
+CSIS receiver, rkisp1 ISP and DW100 converter. Separate overlays select CSI1
+(I2C5, CSIS0, ISP0) and CSI2 (I2C6, CSIS1, ISP1). These additions have not yet
+been validated with an IMX258 on hardware. Concurrent capture also requires
+hardware testing; both ISPs share the DW100 converter.
+
+## Build and boot
+
+Enable the existing common profile in `conf/local.conf`:
+
+```bitbake
+require conf/distro/include/compulab-libcamera-imx.inc
+```
+
+The kernel source must include the IMX258 libcamera changes in this layer's
+matching `linux-compulab` branch, or be supplied through `devtool modify`.
+The profile selects `libcamera-imx.config`, including `VIDEO_IMX258`, `VIDEO_DW9714` and the
+Si5351 clock driver. It also installs `kernel-modules`, libcamera, its GStreamer
+plugin and the shared `libcamera-imx-config` runtime configuration.
+
+```sh
+bitbake virtual/kernel kernel-module-isp-vvcam libcamera libcamera-imx-config
+```
+
+Deploy the matching kernel and modules. Boot with
+`mcm-imx8pv2-libcamera-base.dtb`, the required carrier/display overlays and
+one of these camera overlays:
+
+| Connector | Overlay |
+| --- | --- |
+| CSI1 | `mcm-imx8pv2-imx258-libcamera-csi1.dtbo` |
+| CSI2 | `mcm-imx8pv2-imx258-libcamera-csi2.dtbo` |
+
+Both camera overlays can be applied to describe two IMX258 sensors. Do not
+combine a vendor camera overlay and a libcamera overlay on the same connector.
+The device trees are listed in the machine configuration regardless of distro
+features; selecting the profile additionally enables the required drivers.
+
+On the current DUT, U-Boot reads the active kernel and device trees from the
+FAT boot partition mounted at `/run/media/boot-mmcblk2p1`, rather than the root
+filesystem's `/boot`. Retain the working boot files for rollback and power off
+before changing camera modules.
+
+## Adapter wiring
+
+The sensor address is `0x10` on either bus. The Si5351 on I2C5 supplies a
+24 MHz reference through output 0 for CSI1 and output 1 for CSI2. I2C5 must
+therefore remain enabled for a CSI2-only configuration.
+
+Each sensor uses four CSI lanes and RAW10. The endpoint lists 636 MHz and
+321 MHz link frequencies to match the in-tree driver's 24 MHz PLL tables;
+the vendor overlay's 1.2 GHz value must not be copied into this configuration.
+
+The adapter switches select VANA 2.8 V, VDIG 1.2 V and VIF 1.8 V. Software
+controls their common 3.3 V feed through GPIO8 (CSI1) or GPIO13 (CSI2).
+The module reset/enable line is GPIO7 or GPIO12, respectively. It is expressed
+as active-low `powerdown-gpios`, matching the in-tree driver's assert/deassert
+sequence: low for reset, high to run. The regulators are managed by runtime
+PM rather than forced permanently on.
+
+## Driver selection and testing
+
+With `libcamera-imx` enabled, the VVCAM recipe omits its `imx258.ko` and
+`imx219.ko`, preventing modules in `updates/` from overriding the in-tree
+drivers. Builds without the feature retain both vendor modules. An existing
+DUT also needs its old vendor IMX258 package removed when installing the
+new matching kernel/modules; simply copying another module does not fix
+module precedence.
+
+```sh
+modinfo -n imx258
+cam -l
+cam -c 1 --capture=30 --stream width=1920,height=1080
+```
+
+The selected module must be under `kernel/drivers/media/i2c/`, rather than
+`updates/`. Select the desired camera reported by `cam -l` when both are fitted.
+
+For a Wayland preview:
+
+```sh
+export XDG_RUNTIME_DIR=/run/user/0
+export WAYLAND_DISPLAY=wayland-0
+gst-launch-1.0 -e libcamerasrc ! video/x-raw,width=1920,height=1080,format=NV12 ! queue ! waylandsink sync=false
+```
+
+Libcamera 0.6.0 already provides the IMX258 sensor helper and rkisp1 tuning.
+That tuning was developed for another camera module, so lens shading and
+colour quality may need calibration.
+
+## Lens focus
+
+Each overlay associates the sensor with a DW9714 actuator at address `0x0c`
+on the same I2C bus through `lens-focus`. Its `vcc-supply` references the
+adapter's switchable module power feed so the sensor and actuator share
+ownership of that feed. No separate actuator shutdown GPIO is assumed.
+`CONFIG_VIDEO_DW9714=m` explicitly enables the driver in the common kernel
+fragment; the BSP packages it with the other kernel modules.
+
+This adds the lens association and the V4L2 `focus_absolute` control. The
+libcamera 0.6.0 rkisp1 pipeline/IPA does not implement autofocus or expose
+`LensPosition`, so this device-tree change alone does not enable automatic
+focusing. For manual testing, identify the DW9714 subdevice with `media-ctl -p`
+and replace `N` below with its subdevice number:
+
+```sh
+v4l2-ctl -d /dev/v4l-subdevN --list-ctrls
+v4l2-ctl -d /dev/v4l-subdevN --set-ctrl=focus_absolute=512
+```
+
+The actuator exposes positions from 0 to 1023. Lens movement and focus
+calibration still require hardware testing.
