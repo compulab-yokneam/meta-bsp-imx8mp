@@ -2,6 +2,7 @@ COMPULAB_MCM_IMX8PV2_DEVICETREES = " \
     compulab/mcm-imx8pv2.dtb \
     compulab/mcm-imx8pv2-som.dtb \
     compulab/mcm-imx8pv2-base.dtb \
+    compulab/mcm-imx8pv2-libcamera-base.dtb \
     compulab/sbc-mcm8pv2-headless.dtb \
     compulab/sbc-mcm8pv2-hdmi.dtb \
     compulab/sbc-mcm8pv2-lvds.dtb \
@@ -47,4 +48,8 @@ COMPULAB_MCM_IMX8PV2_DEVICETREES = " \
     compulab/mcm-imx8pv2_mipi-csi1-ar0234.dtbo \
     compulab/mcm-imx8pv2_mipi-csi1-ar0830.dtbo \
     compulab/mcm-imx8pv2_mipi-csi2-ar0830.dtbo \
+    compulab/mcm-imx8pv2-imx219-libcamera-csi1.dtbo \
+    compulab/mcm-imx8pv2-imx219-libcamera-csi2.dtbo \
+    compulab/mcm-imx8pv2-imx477-libcamera-csi1.dtbo \
+    compulab/mcm-imx8pv2-imx477-libcamera-csi2.dtbo \
 "
