@@ -112,3 +112,22 @@ v4l2-ctl -d /dev/v4l-subdevN --set-ctrl=focus_absolute=512
 
 The actuator exposes positions from 0 to 1023. Lens movement and focus
 calibration still require hardware testing.
+
+## Startup diagnostics
+
+The opt-in libcamera append makes the existing uniform 5x5 exposure metering
+and grey-world AWB selection explicit in `imx258.yaml`. The supplied lens-shading
+tables remain unchanged. Missing optional colour-temperature calibration stays
+visible at INFO; no replacement calibration curve is invented.
+
+Libcamera 0.6.0 has no characterized IMX258 control-delay entries. The BSP
+retains the existing exposure/gain/vblank/hblank fallback of 2/1/2/2 frames and
+reports this unverified status at INFO for IMX258. It does not fill the static
+sensor properties with assumed measured values. Missing delays for other
+sensors still warn, and malformed tuning still produces diagnostics. Measuring
+the actual control delays and calibrating the modules remain separate work.
+
+DUT verification: `cam -l` and a short dual-IMX258 GStreamer compositor test
+(two 1920x1080 NV12 inputs, 1920x540 output at 15 fps, 30 output buffers)
+completed without WARN/ERROR messages. The unverified delay notice remained
+visible at INFO. BitBake package generation and package QA passed.

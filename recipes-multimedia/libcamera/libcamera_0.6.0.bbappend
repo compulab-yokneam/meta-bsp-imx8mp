@@ -5,4 +5,10 @@ OVERRIDES:append = "${@bb.utils.contains('DISTRO_FEATURES', 'libcamera-imx', ':l
 
 LIBCAMERA_PIPELINES:libcamera-imx = "rkisp1,imx8-isi,uvcvideo"
 PACKAGECONFIG:append:libcamera-imx = " gst"
-SRC_URI:append:libcamera-imx = " file://0001-ipa-libipa-fix-non-contiguous-frame-contexts.patch"
+SRC_URI:append:libcamera-imx = " \
+    file://0001-ipa-libipa-fix-non-contiguous-frame-contexts.patch \
+    file://0002-ipa-handle-absent-optional-colour-gain-calibration.patch \
+    file://0003-rkisp1-add-imx477-baseline-and-explicit-metering.patch \
+    file://0004-ipa-grey-awb-allow-absent-temperature-calibration.patch \
+    file://0005-libcamera-make-imx258-fallback-defaults-explicit.patch \
+"

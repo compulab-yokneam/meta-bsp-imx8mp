@@ -1,0 +1,118 @@
+From: Valentin Raevsky <valentin@compulab.co.il>
+Subject: [PATCH] rkisp1: add IMX477 baseline and explicit metering
+
+Provide an IMX477 baseline using the same algorithms as uncalibrated.yaml
+and the sensor black level already used by the Raspberry Pi IMX477 tuning.
+Declare grey-world AWB and uniform 5x5 exposure metering for IMX219/IMX477
+on i.MX8MP. These preserve the existing algorithm defaults and IMX219 lens
+shading data without inventing colour-temperature calibration.
+
+Install the new tuning through the standard rkisp1 Meson data list.
+
+Upstream-Status: Inappropriate [i.MX8MP baseline tuning]
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -637,6 +637,8 @@
+ public:
+ 	CameraSensorHelperImx477()
+ 	{
++		/* Match the IMX477 Raspberry Pi tuning (16-bit scale). */
++		blackLevel_ = 4096;
+ 		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
+ 	}
+ };
+diff --git a/src/ipa/rkisp1/data/imx219.yaml b/src/ipa/rkisp1/data/imx219.yaml
+--- a/src/ipa/rkisp1/data/imx219.yaml
++++ b/src/ipa/rkisp1/data/imx219.yaml
+@@ -4,7 +4,35 @@
+ version: 1
+ algorithms:
+   - Agc:
++      AeMeteringMode:
++        MeteringMatrix:
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
+   - Awb:
++      algorithm: grey
+   - BlackLevelCorrection:
+   - LensShadingCorrection:
+       x-size: [ 0.0625, 0.0625, 0.0625, 0.0625, 0.0625, 0.0625, 0.0625, 0.0625 ]
+diff --git a/src/ipa/rkisp1/data/imx477.yaml b/src/ipa/rkisp1/data/imx477.yaml
+new file mode 100644
+--- /dev/null
++++ b/src/ipa/rkisp1/data/imx477.yaml
+@@ -0,0 +1,37 @@
++# SPDX-License-Identifier: CC0-1.0
++# i.MX8MP baseline defaults, not module-specific colour/lens calibration.
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - Agc:
++      AeMeteringMode:
++        MeteringMatrix:
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++  - Awb:
++      algorithm: grey
++  - BlackLevelCorrection:
+diff --git a/src/ipa/rkisp1/data/meson.build b/src/ipa/rkisp1/data/meson.build
+--- a/src/ipa/rkisp1/data/meson.build
++++ b/src/ipa/rkisp1/data/meson.build
+@@ -3,6 +3,7 @@
+ conf_files = files([
+     'imx219.yaml',
+     'imx258.yaml',
++    'imx477.yaml',
+     'ov2685.yaml',
+     'ov4689.yaml',
+     'ov5640.yaml',

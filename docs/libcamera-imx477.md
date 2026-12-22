@@ -115,10 +115,12 @@ The patch stores contexts in allocation order and looks them up by frame number.
 
 ## Tuning and scope
 
-Libcamera 0.6.0 includes an IMX477 gain helper. The rkisp1 IPA falls back to its
-`uncalibrated.yaml` profile when no sensor-specific tuning file is installed.
-This can exercise the capture/auto-control path, but dedicated black-level,
-colour and lens-shading calibration is needed to assess production image quality.
+The opt-in libcamera recipe installs an IMX477 baseline rkisp1 profile and
+adds the sensor-helper black level of 4096 (16-bit scale), matching the existing
+fallback and Raspberry Pi IMX477 tuning. The baseline explicitly selects uniform
+5x5 exposure metering and automatic grey-world white balance. Dedicated
+black-level validation, colour and lens-shading calibration are still needed
+to assess production image quality.
 Raspberry Pi IPA tuning JSON and NXP `isp-imx` calibration XML are not rkisp1
 profiles. CSI2 overlays are available; CSI2 capture, concurrent streaming and autofocus
 have not been validated on hardware.
@@ -259,3 +261,35 @@ selection, GStreamer option and FCQueue patch. These settings apply only when
 settings are retained. The VVCAM bbappend independently uses the same feature
 to omit its conflicting IMX219 and IMX258 modules. Device-tree outputs remain
 controlled unconditionally by the machine payload.
+
+## Optional tuning parameters and startup diagnostics
+
+The `libcamera-imx` recipe patches handle absent optional colour-gain curves
+without logging a malformed-YAML error. Explicitly supplied malformed curves
+still produce diagnostics. Explicit manual temperature requests without a curve
+warn and preserve the previous gains/temperature. Missing calibration is reported
+at INFO; automatic grey-world AWB remains available. Manual colour-temperature
+accuracy requires a measured `colourGains` curve, which is not fabricated by
+this BSP.
+
+The IMX219 and IMX477 profiles explicitly select uniform 5x5 exposure metering
+for i.MX8MP and grey-world AWB. These match the previous fallback algorithms.
+The existing IMX219 lens-shading tables are preserved. IMX477 now has a baseline
+`imx477.yaml`, rather than relying on `uncalibrated.yaml`; it is not a fully
+calibrated camera/lens profile. The sensor-helper black-level default matches
+the previous fallback, so this change does not alter the default subtraction.
+
+Build and install the matching `libcamera` and `libcamera-gst` packages. No
+kernel, device-tree or reboot change is needed for these tuning updates.
+Verify `cam -l` and capture from each connected camera. The earlier startup
+WARN/ERROR messages should be absent, with the calibration limitation retained
+as an INFO message. Production image quality and manual colour-temperature
+control still require calibration with the actual camera modules.
+
+DUT validation with IMX477 on CSI1 and IMX219 on CSI2: `cam -l` and ten
+1920x1080 NV12 frames from each sensor, captured individually, completed
+without WARN/ERROR messages. An intentionally malformed `colourGains` node
+still produced parser diagnostics. An unsupported manual 6500 K request
+warned and preserved the previous 5000 K metadata and gains. These short
+checks verify initialization and capture, not full image calibration or
+concurrent streaming.

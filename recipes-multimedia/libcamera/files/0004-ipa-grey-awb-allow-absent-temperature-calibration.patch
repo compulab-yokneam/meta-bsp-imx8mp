@@ -1,0 +1,71 @@
+From: Valentin Raevsky <valentin@compulab.co.il>
+Subject: [PATCH] ipa: grey AWB: allow absent temperature calibration
+
+Grey-world automatic white balance does not need a colour-temperature
+curve. Report an absent optional curve and its manual-control limitation
+at INFO. Keep the existing warning and parser validation for explicitly
+supplied malformed curves. Return an empty optional for unavailable gain
+queries without logging an error during automatic startup. Warn at the
+rkisp1 manual-control call site if an application explicitly requests an
+uncalibrated colour temperature, preserving the last valid manual state.
+No synthetic calibration values are added.
+
+Upstream-Status: Inappropriate [BSP optional-calibration reporting policy]
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+
+diff --git a/src/ipa/libipa/awb_grey.cpp b/src/ipa/libipa/awb_grey.cpp
+--- a/src/ipa/libipa/awb_grey.cpp
++++ b/src/ipa/libipa/awb_grey.cpp
+@@ -43,6 +43,14 @@
+  */
+ int AwbGrey::init(const YamlObject &tuningData)
+ {
++	/* A colour-temperature curve is optional for automatic grey-world AWB. */
++	if (!tuningData.contains("colourGains")) {
++		LOG(Awb, Info)
++			<< "No colour-temperature calibration; "
++			<< "automatic white balance remains available";
++		return 0;
++	}
++
+ 	Interpolator<Vector<double, 2>> gains;
+ 	int ret = gains.readYaml(tuningData["colourGains"], "ct", "gains");
+ 	if (ret < 0)
+@@ -96,14 +104,12 @@
+  * gains configured in the colour temperature curve.
+  *
+  * \return The colour gains if a colour temperature curve is available,
+- * [1, 1, 1] otherwise.
++ * std::nullopt otherwise.
+  */
+ std::optional<RGB<double>> AwbGrey::gainsFromColourTemperature(double colourTemperature)
+ {
+-	if (!colourGainCurve_) {
+-		LOG(Awb, Error) << "No gains defined";
++	if (!colourGainCurve_)
+ 		return std::nullopt;
+-	}
+ 
+ 	auto gains = colourGainCurve_->getInterpolated(colourTemperature);
+ 	return RGB<double>{ { gains[0], 1.0, gains[1] } };
+diff --git a/src/ipa/rkisp1/algorithms/awb.cpp b/src/ipa/rkisp1/algorithms/awb.cpp
+--- a/src/ipa/rkisp1/algorithms/awb.cpp
++++ b/src/ipa/rkisp1/algorithms/awb.cpp
+@@ -191,12 +191,16 @@
+ 		 */
+ 		update = true;
+ 	} else if (colourTemperature) {
+-		awb.manual.temperatureK = *colourTemperature;
+ 		const auto &gains = awbAlgo_->gainsFromColourTemperature(*colourTemperature);
+ 		if (gains) {
++			awb.manual.temperatureK = *colourTemperature;
+ 			awb.manual.gains.r() = gains->r();
+ 			awb.manual.gains.b() = gains->b();
+ 			update = true;
++		} else {
++			LOG(RkISP1Awb, Warning)
++				<< "Ignoring manual colour temperature: "
++				<< "no calibrated gain curve";
+ 		}
+ 	}
+ 

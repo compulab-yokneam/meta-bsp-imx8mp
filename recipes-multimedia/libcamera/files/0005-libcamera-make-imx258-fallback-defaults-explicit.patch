@@ -1,0 +1,58 @@
+From: Valentin Raevsky <valentin@compulab.co.il>
+Subject: [PATCH] libcamera: make IMX258 fallback defaults explicit
+
+Declare the same uniform 5x5 metering and grey-world AWB defaults that
+rkisp1 already uses when the IMX258 tuning file omits these settings.
+Preserve the existing lens-shading calibration data.
+
+IMX258 has no characterized static control delays in libcamera 0.6.0.
+Keep the existing 2/1/2/2-frame fallback unchanged and explicitly report
+its unverified status at INFO for this sensor. Do not populate the static
+properties with assumed measurements. Unknown delays for other sensors
+continue to warn, and malformed tuning retains its existing diagnostics.
+
+Upstream-Status: Inappropriate [BSP IMX258 baseline diagnostic policy]
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+
+diff --git a/src/ipa/rkisp1/data/imx258.yaml b/src/ipa/rkisp1/data/imx258.yaml
+--- a/src/ipa/rkisp1/data/imx258.yaml
++++ b/src/ipa/rkisp1/data/imx258.yaml
+@@ -4,7 +4,14 @@
+ version: 1
+ algorithms:
+   - Agc:
++      AeMeteringMode:
++        MeteringMatrix: [1, 1, 1, 1, 1,
++                        1, 1, 1, 1, 1,
++                        1, 1, 1, 1, 1,
++                        1, 1, 1, 1, 1,
++                        1, 1, 1, 1, 1]
+   - Awb:
++      algorithm: grey
+   - BlackLevelCorrection:
+   - LensShadingCorrection:
+       x-size: [ 0.0625, 0.0625, 0.0625, 0.0625, 0.0625, 0.0625, 0.0625, 0.0625 ]
+diff --git a/src/libcamera/sensor/camera_sensor_legacy.cpp b/src/libcamera/sensor/camera_sensor_legacy.cpp
+--- a/src/libcamera/sensor/camera_sensor_legacy.cpp
++++ b/src/libcamera/sensor/camera_sensor_legacy.cpp
+@@ -499,9 +499,17 @@
+ 	     !staticProps_->sensorDelays.gainDelay &&
+ 	     !staticProps_->sensorDelays.vblankDelay &&
+ 	     !staticProps_->sensorDelays.hblankDelay)) {
+-		LOG(CameraSensor, Warning)
+-			<< "No sensor delays found in static properties. "
+-			   "Assuming unverified defaults.";
++		if (model_ == "imx258") {
++			/* Keep uncharacterized IMX258 timing visible without an alarm. */
++			LOG(CameraSensor, Info)
++				<< "IMX258 sensor delays are not characterized; "
++				   "using unverified defaults (exposure/gain/"
++				   "vblank/hblank: 2/1/2/2 frames)";
++		} else {
++			LOG(CameraSensor, Warning)
++				<< "No sensor delays found in static properties. "
++				   "Assuming unverified defaults.";
++		}
+ 
+ 		return defaultSensorDelays;
+ 	}

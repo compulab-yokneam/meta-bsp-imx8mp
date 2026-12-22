@@ -1,0 +1,24 @@
+From: Shaunak Datar <shaunakkdatar@gmail.com>
+Subject: [PATCH] ipa: libipa: Handle missing YAML nodes in Interpolator
+
+Optional tuning parameters may be absent. Return -ENOENT for an empty
+node before validating its type, avoiding a misleading ERROR log while
+retaining validation of explicitly supplied values.
+
+Upstream-Status: Backport [https://patchwork.libcamera.org/patch/26812/]
+Signed-off-by: Shaunak Datar <shaunakkdatar@gmail.com>
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+
+diff --git a/src/ipa/libipa/interpolator.h b/src/ipa/libipa/interpolator.h
+--- a/src/ipa/libipa/interpolator.h
++++ b/src/ipa/libipa/interpolator.h
+@@ -45,6 +45,9 @@
+ 	{
+ 		data_.clear();
+ 		lastInterpolatedKey_.reset();
++
++		if (yaml.isEmpty())
++			return -ENOENT;
+ 
+ 		if (!yaml.isList()) {
+ 			LOG(Interpolator, Error) << "yaml object must be a list";
