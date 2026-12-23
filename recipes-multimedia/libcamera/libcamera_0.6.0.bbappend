@@ -11,4 +11,5 @@ SRC_URI:append:libcamera-imx = " \
     file://0003-rkisp1-add-imx477-baseline-and-explicit-metering.patch \
     file://0004-ipa-grey-awb-allow-absent-temperature-calibration.patch \
     file://0005-libcamera-make-imx258-fallback-defaults-explicit.patch \
+    file://0006-libcamera-add-ar0830-linear-raw10-baseline.patch \
 "

@@ -120,3 +120,12 @@ tuning and fallback diagnostic policy removed the startup WARN/ERROR messages,
 while uncharacterized sensor delays remain explicit at INFO. Lens movement,
 autofocus algorithms, frame synchronization and sustained dual capture remain
 unvalidated.
+
+## AR0830 extension
+
+The separate `CONFIG_VIDEO_AR0830_LIBCAMERA` driver follows the same
+identity separation: `ar0830_libcamera` / `ar0830-libcamera` binds only
+`onnn,ar0830-libcamera`, while the existing VVCAM `ar0830` module keeps
+`onsemi,ar0830`. Both can remain installed. This is a new linear RAW10 driver
+with a matching libcamera helper, rather than a rename of an existing
+standard driver. See [AR0830 setup and validation limits](libcamera-ar0830.md).

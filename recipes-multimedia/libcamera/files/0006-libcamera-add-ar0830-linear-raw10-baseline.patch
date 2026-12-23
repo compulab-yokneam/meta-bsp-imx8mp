@@ -1,0 +1,113 @@
+From: Valentin Raevsky <valentin@compulab.co.il>
+Subject: [PATCH] libcamera: add AR0830 linear RAW10 baseline for rkisp1
+
+Match the separate AR0830 V4L2 driver: analogue control codes are coarse
+3 dB steps, not the VVCAM combined 0.375 dB gain code. Register the
+1.4 um pixel size and the driver's test-pattern menu, and install a
+baseline with explicit matrix metering and grey-world AWB.
+
+No measured black levels, colour/lens calibration or sensor delays are
+available. Leave those unspecified and preserve the existing warnings
+and fallback values rather than presenting guessed calibration as data.
+
+Upstream-Status: Inappropriate [BSP driver integration and uncalibrated baseline]
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+---
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -554,6 +554,18 @@
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("imx219", CameraSensorHelperImx219)
+ 
++/* AR0830 libcamera driver: coarse analogue gain in 3 dB steps. */
++class CameraSensorHelperAr0830 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperAr0830()
++	{
++		gain_ = AnalogueGainExp{ 1.0, expGainDb(3.0) };
++		/* Black level requires measurement with the module's linear mode. */
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("ar0830", CameraSensorHelperAr0830)
++
+ class CameraSensorHelperImx258 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -95,6 +95,18 @@
+ 				.vblankDelay = 2,
+ 				.hblankDelay = 2
+ 			},
++		} },
++		{ "ar0830", {
++			.unitCellSize = { 1400, 1400 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeSolidColor, 1 },
++				{ controls::draft::TestPatternModeColorBars, 2 },
++				{ controls::draft::TestPatternModeColorBarsFadeToGray, 3 },
++				{ controls::draft::TestPatternModePn9, 4 },
++			},
++			/* Uncharacterized: retain the normal timing fallback/warning. */
++			.sensorDelays = { },
+ 		} },
+ 		{ "ar0521", {
+ 			.unitCellSize = { 2200, 2200 },
+diff --git a/src/ipa/rkisp1/data/meson.build b/src/ipa/rkisp1/data/meson.build
+--- a/src/ipa/rkisp1/data/meson.build
++++ b/src/ipa/rkisp1/data/meson.build
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+ conf_files = files([
++    'ar0830.yaml',
+     'imx219.yaml',
+     'imx258.yaml',
+     'imx477.yaml',
+diff --git a/src/ipa/rkisp1/data/ar0830.yaml b/src/ipa/rkisp1/data/ar0830.yaml
+new file mode 100644
+--- /dev/null
++++ b/src/ipa/rkisp1/data/ar0830.yaml
+@@ -0,0 +1,38 @@
++# SPDX-License-Identifier: CC0-1.0
++# AR0830 linear RAW10 baseline, without measured colour/lens/black levels.
++# The IPA uses its existing black-level fallback until the module is tuned.
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - Agc:
++      AeMeteringMode:
++        MeteringMatrix:
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++  - Awb:
++      algorithm: grey
++  - BlackLevelCorrection:
