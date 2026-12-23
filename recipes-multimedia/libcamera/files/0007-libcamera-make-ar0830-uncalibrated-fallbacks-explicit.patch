@@ -1,0 +1,67 @@
+From: Valentin Raevsky <valentin@compulab.co.il>
+Subject: [PATCH] libcamera: make AR0830 uncalibrated fallbacks explicit
+
+Keep the existing AR0830 2/1/2/2-frame control delays and 4096 black-level
+fallback unchanged. Report these unmeasured defaults at INFO instead of
+WARN without publishing guessed calibration or changing image processing.
+
+Add an explicit allow-uncalibrated option to the rkisp1 BLC tuning block.
+Only the AR0830 baseline opts in, and only when no per-channel black-level
+keys are supplied. Other profiles and explicit channel configurations
+retain the existing warning path. AR0830 static delays remain empty;
+unknown delays for other sensors retain their existing diagnostics.
+
+Upstream-Status: Inappropriate [BSP uncalibrated baseline diagnostic policy]
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+---
+diff --git a/src/libcamera/sensor/camera_sensor_legacy.cpp b/src/libcamera/sensor/camera_sensor_legacy.cpp
+--- a/src/libcamera/sensor/camera_sensor_legacy.cpp
++++ b/src/libcamera/sensor/camera_sensor_legacy.cpp
+@@ -503,6 +503,11 @@
+ 			/* Keep uncharacterized IMX258 timing visible without an alarm. */
+ 			LOG(CameraSensor, Info)
+ 				<< "IMX258 sensor delays are not characterized; "
++				   "using unverified defaults (exposure/gain/"
++				   "vblank/hblank: 2/1/2/2 frames)";
++		} else if (model_ == "ar0830") {
++			LOG(CameraSensor, Info)
++				<< "AR0830 sensor delays are not characterized; "
+ 				   "using unverified defaults (exposure/gain/"
+ 				   "vblank/hblank: 2/1/2/2 frames)";
+ 		} else {
+diff --git a/src/ipa/rkisp1/algorithms/blc.cpp b/src/ipa/rkisp1/algorithms/blc.cpp
+--- a/src/ipa/rkisp1/algorithms/blc.cpp
++++ b/src/ipa/rkisp1/algorithms/blc.cpp
+@@ -69,9 +69,20 @@
+ 		 * tuning data to preserve backward compatibility. This should
+ 		 * be removed once all helpers provide the data.
+ 		 */
+-		LOG(RkISP1Blc, Warning)
+-			<< "No black levels provided by camera sensor helper"
+-			<< ", please fix";
++		/* An uncalibrated BSP profile can explicitly accept the fallback. */
++		bool allowUncalibrated =
++			tuningData["allow-uncalibrated"].get<bool>(false) &&
++			!tuningData.contains("R") && !tuningData.contains("Gr") &&
++			!tuningData.contains("Gb") && !tuningData.contains("B");
++		if (allowUncalibrated) {
++			LOG(RkISP1Blc, Info)
++				<< "No measured black levels; using uncalibrated "
++				   "fallback 4096 on all channels (16-bit scale)";
++		} else {
++			LOG(RkISP1Blc, Warning)
++				<< "No black levels provided by camera sensor helper"
++				<< ", please fix";
++		}
+ 
+ 		blackLevelRed_ = levelRed.value_or(4096);
+ 		blackLevelGreenR_ = levelGreenR.value_or(4096);
+diff --git a/src/ipa/rkisp1/data/ar0830.yaml b/src/ipa/rkisp1/data/ar0830.yaml
+--- a/src/ipa/rkisp1/data/ar0830.yaml
++++ b/src/ipa/rkisp1/data/ar0830.yaml
+@@ -36,3 +36,5 @@
+   - Awb:
+       algorithm: grey
+   - BlackLevelCorrection:
++      # Accept the existing fallback until this module is measured.
++      allow-uncalibrated: true

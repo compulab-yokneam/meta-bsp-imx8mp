@@ -21,6 +21,7 @@ The machine payload includes both new DTBOs regardless of distro features;
 the feature enables the driver and libcamera userspace integration.
 The libcamera 0.6.0 append applies patch 0006, adding the `ar0830` gain helper,
 static pixel size/test-pattern mappings and the installed rkisp1 tuning file.
+Patch 0007 makes the accepted uncalibrated fallbacks explicit at INFO.
 Existing IMX219, IMX258 and IMX477 support remains available.
 
 Build the kernel and libcamera packages with the normal BSP environment.
@@ -106,9 +107,9 @@ This is an uncalibrated linear RGB baseline. The gain helper matches the
 standard driver's coarse 3 dB analogue control, not the vendor combined gain
 code. It includes grey-world AWB and explicit uniform matrix metering.
 Black levels, colour/lens shading and frame application delays have not been
-measured. The existing black-level and timing fallbacks remain in use,
-with warnings about their unverified status. HDR, RGB-IR and monochrome
-variants are not implemented.
+measured. The AR0830 baseline explicitly accepts the existing black-level
+and timing fallbacks and reports their unverified status at INFO. HDR,
+RGB-IR and monochrome variants are not implemented.
 
 Before deployment, rebuild the complete kernel and its installed external
 modules for the new kernel release. Do not install a module compiled for the
@@ -167,5 +168,25 @@ frame-size and early-frame-end counters, and ISP input-size/data-loss
 counters stayed at zero after the clock fix. Some sequence numbers were
 skipped around stream startup/teardown; these tests do not establish
 lossless capture or hardware frame synchronization. Black-level and
-control-delay values remain unmeasured; the corresponding startup warnings
-remain visible while these values are uncharacterized.
+control-delay values remain unmeasured; their accepted fallbacks are now
+reported explicitly at INFO.
+
+## Uncalibrated startup diagnostics
+
+Patch 0007 keeps the current fallback values unchanged: black level 4096
+on all channels in the 16-bit domain, and exposure/gain/vblank/hblank
+delays of 2/1/2/2 frames. These values are not measurements. The AR0830
+sensor helper still has no known black level, and static sensor delays
+remain unpopulated.
+
+The AR0830 `BlackLevelCorrection` block opts into
+`allow-uncalibrated: true`, which reports the accepted fallback at INFO
+when no per-channel black-level keys are supplied. Profiles without this
+opt-in retain the existing warning, as do explicit channel configurations,
+including malformed ones. Unknown sensor-delay diagnostics for other
+models are unchanged. No global log-level override is installed.
+
+Replace these fallbacks with measured calibration and characterized delays
+when that data becomes available. Camera enumeration and streaming checks
+verify the diagnostic policy and unchanged fallback values; they do not
+characterize the sensor's physical black level or control delays.
