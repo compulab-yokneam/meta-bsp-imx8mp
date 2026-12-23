@@ -2,9 +2,10 @@
 
 IMX258 uses the EB-EVCAMIQL adapter, the in-tree IMX258 driver, mainline
 CSIS receiver, rkisp1 ISP and DW100 converter. Separate overlays select CSI1
-(I2C5, CSIS0, ISP0) and CSI2 (I2C6, CSIS1, ISP1). These additions have not yet
-been validated with an IMX258 on hardware. Concurrent capture also requires
-hardware testing; both ISPs share the DW100 converter.
+(I2C5, CSIS0, ISP0) and CSI2 (I2C6, CSIS1, ISP1). The user verified capture
+separately on both connectors. A short simultaneous dual-IMX258 compositor
+run also completed successfully; sustained capture and image quality still
+require validation. Both ISPs share the DW100 converter.
 
 ## Build and boot
 
@@ -14,10 +15,12 @@ Enable the existing common profile in `conf/local.conf`:
 require conf/distro/include/compulab-libcamera-imx.inc
 ```
 
-The kernel source must include the IMX258 libcamera changes in this layer's
-matching `linux-compulab` branch, or be supplied through `devtool modify`.
-The profile selects `libcamera-imx.config`, including `VIDEO_IMX258`, `VIDEO_DW9714` and the
-Si5351 clock driver. It also installs `kernel-modules`, libcamera, its GStreamer
+The selected kernel source must contain `linux-compulab` commit
+`7ae70b98b3f1` or later, which provides the separate libcamera driver identities.
+The recipe uses `AUTOREV`; publish that commit on its configured branch or
+supply the source through an enabled devtool workspace.
+The profile selects `libcamera-imx.config`, including `VIDEO_IMX258`,
+`VIDEO_DW9714` and the Si5351 clock driver. It also installs `kernel-modules`, libcamera, its GStreamer
 plugin and the shared `libcamera-imx-config` runtime configuration.
 
 ```sh
@@ -62,21 +65,28 @@ PM rather than forced permanently on.
 
 ## Driver selection and testing
 
-With `libcamera-imx` enabled, the VVCAM recipe omits its `imx258.ko` and
-`imx219.ko`, preventing modules in `updates/` from overriding the in-tree
-drivers. Builds without the feature retain both vendor modules. An existing
-DUT also needs its old vendor IMX258 package removed when installing the
-new matching kernel/modules; simply copying another module does not fix
-module precedence.
+The opt-in fragment enables `CONFIG_VIDEO_IMX258_LIBCAMERA=y`. Its in-tree
+module is `imx258_libcamera.ko`, its I2C driver is `imx258-libcamera`, and the
+libcamera overlays use `sony,imx258-pdaf-libcamera` for the PDAF module.
+The media model stays `imx258`, selecting the existing sensor helper and
+`imx258.yaml` tuning file.
+
+VVCAM keeps its own `imx258.ko` and `imx219.ko` modules. Their ordinary Sony
+compatibles select the vendor drivers in vendor overlays. Both driver families
+can be installed and loaded; each sensor binds to the one selected by its
+overlay. See [driver coexistence and migration](libcamera-driver-coexistence.md)
+for upgrading a DUT that used the previous omission/diversion workaround.
 
 ```sh
+modinfo -n imx258_libcamera
 modinfo -n imx258
 cam -l
 cam -c 1 --capture=30 --stream width=1920,height=1080
 ```
 
-The selected module must be under `kernel/drivers/media/i2c/`, rather than
-`updates/`. Select the desired camera reported by `cam -l` when both are fitted.
+The libcamera module resolves under `kernel/drivers/media/i2c/`; the vendor
+module resolves under `updates/`. Select the desired camera reported by
+`cam -l` when both are fitted.
 
 For a Wayland preview:
 

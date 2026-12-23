@@ -1,10 +1,11 @@
-# MCM-iMX8Pv2 CSI1 IMX219 with libcamera
+# MCM-iMX8Pv2 IMX219 with libcamera
 
 This opt-in configuration uses the upstream IMX219 sensor driver, mainline
 CSIS receiver, rkisp1 ISP and DW100 scaler on MCM-iMX8Pv2 with EB-EVCAMRPI.
 It follows the working CSI1 IMX477 libcamera route and also provides a CSI2
-overlay routed through ISP1. CSI2 capture and concurrent streaming have not yet
-been validated on hardware.
+overlay routed through ISP1. Capture has been exercised on both interfaces;
+longer CSI2 runs still show severe frame drops and an rkisp1 IRQ-delay warning.
+Concurrent streaming with IMX219 remains unvalidated.
 
 ## Build
 
@@ -35,26 +36,30 @@ rollback, and power off before exchanging camera modules.
 
 ## Driver selection
 
-VVCAM also supplies a driver named `imx219.ko`, normally installed in `updates/`,
-which depmod prefers over the upstream driver in `kernel/drivers/media/i2c/`.
-This BSP bundles upstream modules in `kernel-modules`, while VVCAM supplies a
-separate IMX219 package. For this opt-in build, the VVCAM recipe omits its IMX219
-module at install time, leaving the upstream driver as the sole implementation.
-The conflicting VVCAM IMX258 module is also omitted; other sensors remain packaged.
-Builds without the `libcamera-imx` distro feature retain the vendor IMX219 module.
+The opt-in kernel fragment enables `CONFIG_VIDEO_IMX219_LIBCAMERA=y` and
+`CONFIG_VIDEO_IMX258_LIBCAMERA=y`. The in-tree drivers are then built as
+`imx219_libcamera.ko` and `imx258_libcamera.ko`, with I2C driver names
+`imx219-libcamera` and `imx258-libcamera`. The media sensor models remain
+`imx219` and `imx258` so existing libcamera helpers and tuning files work.
 
-Check the selected module after deploying the matching kernel and modules:
+VVCAM retains its `imx219.ko` and `imx258.ko` modules in `updates/`. Both
+families can be installed and loaded without module or driver-name conflicts.
+The libcamera overlays use only `sony,imx219-libcamera` or
+`sony,imx258-pdaf-libcamera` in the supplied PDAF overlays. Vendor overlays
+retain their ordinary Sony compatibles.
+Do not add an ordinary compatible as a fallback to the libcamera overlay.
 
 ```sh
+modinfo -n imx219_libcamera
 modinfo -n imx219
+readlink /sys/bus/i2c/devices/4-0010/driver
 ```
 
-It must resolve to `kernel/drivers/media/i2c/imx219.ko` (possibly compressed),
-not `updates/imx219.ko`. Installing a standalone upstream module into an existing
-kernel's directory without removing that kernel's vendor IMX219 package does
-not resolve the collision. Booting the old vendor IMX219 device tree with the
-upstream module is not supported; retain the old matching kernel/modules for
-that workflow.
+The first module resolves under `kernel/drivers/media/i2c/`, the second under
+`updates/`. Adjust the I2C device to `5-0010` for CSI2. A libcamera IMX219
+sensor binds to `/sys/bus/i2c/drivers/imx219-libcamera/`. Match the kernel
+options, modules and new overlays when upgrading; see
+[driver coexistence and migration](libcamera-driver-coexistence.md).
 
 ## Wiring and media graph
 
@@ -64,7 +69,8 @@ two CSI-2 lanes `<1 2>`, and 456 MHz link frequency. The previous vendor overlay
 EB-EVCAMRPI routes GPIO6 (CSI1_PWR_DWN) to the module enable/XCLR; this driver
 uses an active-high enable through its `reset-gpios` property. The module's
 fixed rails are represented as VANA 2.8 V, VDIG 1.8 V and VDDL 1.2 V, fed from
-the adapter's 3.3 V supply.
+the adapter's 3.3 V supply. VANA also controls GPIO7 (CSI1) or GPIO12 (CSI2),
+active high, independently of the GPIO6/11 reset/enable lines.
 
 The external CSIS pixel link enters ISP0 port 1 as a parallel bus. The ISP is
 clocked at 400 MHz. The driver control callback caches values before runtime PM
@@ -91,18 +97,21 @@ active compositor. Libcamera 0.6.0 already contains IMX219 gain-helper and senso
 property entries. Sensor/lens-specific rkisp1 tuning is still required for
 production image quality; Raspberry Pi IPA JSON is not an rkisp1 tuning file.
 
-## Validation
+## Earlier validation
 
 The opt-in kernel, VVCAM, libcamera and runtime-configuration build completed
 successfully (6,094 tasks). The applied kernel patch matches the workspace
 sources, and the compiled DTB was checked for the sensor address, supplies,
 enable GPIO, clocks, lanes and reciprocal CSIS/ISP endpoints. The packaged
-`kernel-modules` contains the upstream IMX219 driver; no vendor IMX219 package
-was generated for this kernel release.
+`kernel-modules` contained the upstream IMX219 driver; that historical build
+omitted the vendor module. The current coexistence scheme retains the vendor
+package and gives the in-tree driver its own module name.
 
 CSI1 IMX219 probe, capture and Wayland preview were subsequently verified on
 the DUT after correcting the control-write error accumulator described below.
-CSI2 capture and concurrent streaming remain untested on hardware.
+CSI2 capture was subsequently exercised with the coexistence build; longer
+runs still show frame drops and the rkisp1 IRQ-delay warning. Concurrent
+IMX219 streaming remains unvalidated.
 
 ### Hardware follow-up: control-write error accumulator
 
@@ -120,19 +129,20 @@ completed at approximately 15 fps. Unconstrained capture showed substantial
 frame loss; the 0.6.0 rkisp1 handler ignores startup frame-duration controls.
 Further frame-rate handling is separate from the no-picture driver fix.
 
-The previously staged kernel-modules package predates this follow-up. The
-staging directory now includes `hotfix/imx219.ko`; the recorded installer
-applies it after the base packages. A fresh Yocto build from the published
-kernel source includes the fix directly.
+That earlier staging directory included `hotfix/imx219.ko` because its base
+package predated the fix. Current kernel builds include the correction and
+package `imx219_libcamera.ko`; do not apply that obsolete ordinary-name hotfix
+to a coexistence installation.
 
 ## In-tree kernel configuration
 
-The published kernel commit `459043186565` contains the shared libcamera base,
-four sensor overlays, runtime-PM fixes and
-`arch/arm64/configs/libcamera-imx.config`. The kernel recipe follows the
-`linux-compulab_v6.18.20` branch through its existing `AUTOREV` setting.
-The opt-in include does not apply an exported kernel patch or fetch duplicate
-layer-side kernel fragments.
+Use `linux-compulab` commit `7ae70b98b3f1` or a later revision containing the
+coexistence changes. It includes the shared base, all six sensor overlays,
+runtime-PM fixes and `arch/arm64/configs/libcamera-imx.config`, including the
+separate IMX219/IMX258 driver identities. The recipe follows
+`linux-compulab_v6.18.20` through `AUTOREV`: make the commit available on that
+branch or enable the devtool workspace before building. The opt-in include
+does not apply an exported kernel patch or fetch duplicate kernel fragments.
 
 The common include appends `libcamera-imx` to `DISTRO_FEATURES`.
 `recipes-kernel/linux/compulab/6.x.y/imx8mp.inc` then appends
@@ -144,16 +154,20 @@ rkisp1, DW100, IMX219, IMX258 and IMX477 support.
 The distro feature selects the kernel fragment and, for libcamera 0.6.0,
 the recipe-local pipelines, GStreamer option and FCQueue patch. The common
 include pins that version and installs the runtime packages. The VVCAM
-bbappend uses the feature to omit its conflicting IMX219 and IMX258 modules.
+recipe retains its IMX219 and IMX258 modules. The kernel fragment selects
+separate names and compatibles for the in-tree drivers; see
+[driver coexistence](libcamera-driver-coexistence.md).
 Device-tree deployment is selected unconditionally by the MCM-iMX8Pv2 machine
 payload, independently of distro features. That payload always includes the
 shared base and all six sensor overlays.
 
-Validation against published revision `459043186565` passed with
-`bitbake -c kernel_configcheck virtual/kernel` (660 tasks). The configuration
-log resolves `libcamera-imx.config` from the kernel's `arch/arm64/configs`
-directory, and all seven requested settings match the resulting `.config`.
-This check configures the kernel without compiling a kernel image or rootfs.
+The fragment contains twelve settings, including
+`CONFIG_VIDEO_IMX219_LIBCAMERA=y` and `CONFIG_VIDEO_IMX258_LIBCAMERA=y`.
+The full kernel and external-module build from the source snapshot later
+committed as `7ae70b98b3f1` passed packaging and QA. Both options were also
+verified in the running DUT kernel. See the
+[coexistence validation](libcamera-driver-coexistence.md#build-and-metadata-verification)
+for the tested kernel release and remaining hardware limitations.
 
 ## Sensor overlay
 
@@ -182,6 +196,7 @@ CSI1 `-csi1.dtbo` and CSI2 `-csi2.dtbo` independently of distro features.
 | --- | --- | --- |
 | Sensor bus | I2C5 | I2C6 |
 | Module enable | sbc_gpio GPIO6 | sbc_gpio GPIO11 |
+| VANA control | sbc_gpio GPIO7 | sbc_gpio GPIO12 |
 | Receiver | mipi_csi_0 | mipi_csi_1 |
 | ISP | ISP0 external port 1 | ISP1 external port 1 |
 
@@ -194,13 +209,15 @@ enable binding, with active-high semantics, on GPIO6/11.
 Choose at most one sensor overlay per connector. Overlay application and
 reciprocal graph links were checked for all four standalone configurations
 and all four CSI1/CSI2 sensor pairings, including two identical sensors.
-This verifies the device-tree composition; CSI2 hardware capture and
-concurrent libcamera streaming/scaling remain untested. Both ISPs share the
-clock root, and only one DW100 converter is available. Select the intended
+These checks verify device-tree composition. CSI2 capture was subsequently
+exercised but still shows the timing issue described above. Concurrent IMX219
+streaming/scaling remains unvalidated. Both ISPs share the clock root, and only
+one DW100 converter is available. Select the intended
 camera using the index or identifier reported by `cam --list`.
 
 All four DTBOs compile and all eight standalone/paired overlay graph checks
-pass. CSI2 hardware capture and concurrent streaming remain unvalidated.
+pass. See the coexistence guide for subsequent CSI2 capture results; concurrent
+IMX219 streaming remains unvalidated.
 
 ## Machine device-tree payload
 
@@ -220,9 +237,10 @@ and image contents stay in distro/image scope rather than a recipe datastore.
 `recipes-multimedia/libcamera/libcamera_0.6.0.bbappend` owns the pipeline
 selection, GStreamer option and FCQueue patch. These settings apply only when
 `DISTRO_FEATURES` contains `libcamera-imx`; otherwise the original recipe
-settings are retained. The VVCAM bbappend independently uses the same feature
-to omit its conflicting IMX219 and IMX258 modules. Device-tree outputs remain
-controlled unconditionally by the machine payload.
+settings are retained. The VVCAM modules remain packaged in either case;
+the opt-in kernel fragment gives the in-tree IMX219/IMX258 modules separate
+identities. Device-tree outputs remain controlled unconditionally by the
+machine payload.
 
 ## Optional tuning parameters and startup diagnostics
 

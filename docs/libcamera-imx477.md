@@ -165,12 +165,13 @@ the generic tuning profile. These tests used the existing kernel and DTB.
 
 ## In-tree kernel configuration
 
-The published kernel commit `459043186565` contains the shared libcamera base,
-four sensor overlays, runtime-PM fixes and
-`arch/arm64/configs/libcamera-imx.config`. The kernel recipe follows the
-`linux-compulab_v6.18.20` branch through its existing `AUTOREV` setting.
-The opt-in include does not apply an exported kernel patch or fetch duplicate
-layer-side kernel fragments.
+Use `linux-compulab` commit `7ae70b98b3f1` or a later revision containing the
+coexistence changes. It includes the shared base, all six sensor overlays,
+runtime-PM fixes and `arch/arm64/configs/libcamera-imx.config`, including the
+separate IMX219/IMX258 driver identities. The recipe follows
+`linux-compulab_v6.18.20` through `AUTOREV`: make the commit available on that
+branch or enable the devtool workspace before building. The opt-in include
+does not apply an exported kernel patch or fetch duplicate kernel fragments.
 
 The common include appends `libcamera-imx` to `DISTRO_FEATURES`.
 `recipes-kernel/linux/compulab/6.x.y/imx8mp.inc` then appends
@@ -182,16 +183,20 @@ rkisp1, DW100, IMX219, IMX258 and IMX477 support.
 The distro feature selects the kernel fragment and, for libcamera 0.6.0,
 the recipe-local pipelines, GStreamer option and FCQueue patch. The common
 include pins that version and installs the runtime packages. The VVCAM
-bbappend uses the feature to omit its conflicting IMX219 and IMX258 modules.
+recipe retains its IMX219 and IMX258 modules. The kernel fragment selects
+separate names and compatibles for the in-tree drivers; see
+[driver coexistence](libcamera-driver-coexistence.md).
 Device-tree deployment is selected unconditionally by the MCM-iMX8Pv2 machine
 payload, independently of distro features. That payload always includes the
 shared base and all six sensor overlays.
 
-Validation against published revision `459043186565` passed with
-`bitbake -c kernel_configcheck virtual/kernel` (660 tasks). The configuration
-log resolves `libcamera-imx.config` from the kernel's `arch/arm64/configs`
-directory, and all seven requested settings match the resulting `.config`.
-This check configures the kernel without compiling a kernel image or rootfs.
+The fragment contains twelve settings, including
+`CONFIG_VIDEO_IMX219_LIBCAMERA=y` and `CONFIG_VIDEO_IMX258_LIBCAMERA=y`.
+The full kernel and external-module build from the source snapshot later
+committed as `7ae70b98b3f1` passed packaging and QA. Both options were also
+verified in the running DUT kernel. See the
+[coexistence validation](libcamera-driver-coexistence.md#build-and-metadata-verification)
+for the tested kernel release and remaining hardware limitations.
 
 ## Sensor overlay
 
@@ -232,13 +237,14 @@ enable binding, with active-high semantics, on GPIO6/11.
 Choose at most one sensor overlay per connector. Overlay application and
 reciprocal graph links were checked for all four standalone configurations
 and all four CSI1/CSI2 sensor pairings, including two identical sensors.
-This verifies the device-tree composition; CSI2 hardware capture and
-concurrent libcamera streaming/scaling remain untested. Both ISPs share the
+This verifies device-tree composition; CSI2 IMX477 capture and simultaneous
+IMX219/IMX477 streaming/scaling remain untested. Both ISPs share the
 clock root, and only one DW100 converter is available. Select the intended
 camera using the index or identifier reported by `cam --list`.
 
 All four DTBOs compile and all eight standalone/paired overlay graph checks
-pass. CSI2 hardware capture and concurrent streaming remain unvalidated.
+pass. CSI2 IMX477 capture and simultaneous IMX219/IMX477 streaming remain
+unvalidated.
 
 ## Machine device-tree payload
 
@@ -258,9 +264,10 @@ and image contents stay in distro/image scope rather than a recipe datastore.
 `recipes-multimedia/libcamera/libcamera_0.6.0.bbappend` owns the pipeline
 selection, GStreamer option and FCQueue patch. These settings apply only when
 `DISTRO_FEATURES` contains `libcamera-imx`; otherwise the original recipe
-settings are retained. The VVCAM bbappend independently uses the same feature
-to omit its conflicting IMX219 and IMX258 modules. Device-tree outputs remain
-controlled unconditionally by the machine payload.
+settings are retained. The VVCAM modules remain packaged in either case;
+the opt-in kernel fragment gives the in-tree IMX219/IMX258 modules separate
+identities. Device-tree outputs remain controlled unconditionally by the
+machine payload.
 
 ## Optional tuning parameters and startup diagnostics
 
