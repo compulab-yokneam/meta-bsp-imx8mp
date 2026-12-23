@@ -129,3 +129,12 @@ identity separation: `ar0830_libcamera` / `ar0830-libcamera` binds only
 `onsemi,ar0830`. Both can remain installed. This is a new linear RAW10 driver
 with a matching libcamera helper, rather than a rename of an existing
 standard driver. See [AR0830 setup and validation limits](libcamera-ar0830.md).
+
+## OV5647 extension
+
+`CONFIG_VIDEO_OV5647_LIBCAMERA=y` builds the in-tree sensor as
+`ov5647_libcamera` / `ov5647-libcamera`, binding only
+`ovti,ov5647-libcamera`. The VVCAM `ov5647` module keeps `ovti,ov5647`.
+The media model remains `ov5647`. The BSP option also adapts the in-tree
+driver to the board's 24 MHz clock and limits sensor modes to the current
+ISP graph's input width. See [OV5647 setup and validation limits](libcamera-ov5647.md).

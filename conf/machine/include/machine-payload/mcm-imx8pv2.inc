@@ -50,6 +50,8 @@ COMPULAB_MCM_IMX8PV2_DEVICETREES = " \
     compulab/mcm-imx8pv2_mipi-csi2-ar0830.dtbo \
     compulab/mcm-imx8pv2-ar0830-libcamera-csi1.dtbo \
     compulab/mcm-imx8pv2-ar0830-libcamera-csi2.dtbo \
+    compulab/mcm-imx8pv2-ov5647-libcamera-csi1.dtbo \
+    compulab/mcm-imx8pv2-ov5647-libcamera-csi2.dtbo \
     compulab/mcm-imx8pv2-imx219-libcamera-csi1.dtbo \
     compulab/mcm-imx8pv2-imx219-libcamera-csi2.dtbo \
     compulab/mcm-imx8pv2-imx258-libcamera-csi1.dtbo \

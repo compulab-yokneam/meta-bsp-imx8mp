@@ -1,0 +1,94 @@
+From: Valentin Raevsky <valentin@compulab.co.il>
+Subject: [PATCH] libcamera: add OV5647 rkisp1 baseline
+
+Install a baseline for the existing OV5647 sensor helper: explicit uniform
+matrix metering and grey-world AWB. Reuse the existing RPi OV5647 black
+level (1024 in the 16-bit domain); this is not a new board measurement.
+Map the standard driver's disabled and colour-bar test patterns. Retain
+the existing analogue gain conversion and unverified control delays.
+Colour and lens shading still require module-specific calibration.
+
+Upstream-Status: Inappropriate [BSP uncalibrated sensor integration]
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+---
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -720,6 +720,8 @@
+ public:
+ 	CameraSensorHelperOv5647()
+ 	{
++		/* Reuse the existing RPi OV5647 tuning baseline (16-bit domain). */
++		blackLevel_ = 1024;
+ 		gain_ = AnalogueGainLinear{ 1, 0, 0, 16 };
+ 	}
+ };
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -384,7 +384,10 @@
+ 		} },
+ 		{ "ov5647", {
+ 			.unitCellSize = { 1400, 1400 },
+-			.testPatternModes = {},
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeColorBars, 1 },
++			},
+ 			/*
+ 			 * We run this sensor in a mode where the gain delay is
+ 			 * bumped up to 2. It seems to be the only way to make
+diff --git a/src/ipa/rkisp1/data/meson.build b/src/ipa/rkisp1/data/meson.build
+--- a/src/ipa/rkisp1/data/meson.build
++++ b/src/ipa/rkisp1/data/meson.build
+@@ -8,6 +8,7 @@
+     'ov2685.yaml',
+     'ov4689.yaml',
+     'ov5640.yaml',
++    'ov5647.yaml',
+     'ov5695.yaml',
+     'ov8858.yaml',
+     'uncalibrated.yaml',
+diff --git a/src/ipa/rkisp1/data/ov5647.yaml b/src/ipa/rkisp1/data/ov5647.yaml
+new file mode 100644
+--- /dev/null
++++ b/src/ipa/rkisp1/data/ov5647.yaml
+@@ -0,0 +1,38 @@
++# SPDX-License-Identifier: CC0-1.0
++# OV5647 baseline; colour/lens shading are not calibrated for this module.
++# Black level reuses the upstream RPi OV5647 baseline, not a board measurement.
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - Agc:
++      AeMeteringMode:
++        MeteringMatrix:
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++  - Awb:
++      algorithm: grey
++  - BlackLevelCorrection:

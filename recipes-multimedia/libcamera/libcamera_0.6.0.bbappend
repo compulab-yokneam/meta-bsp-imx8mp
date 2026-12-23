@@ -13,4 +13,5 @@ SRC_URI:append:libcamera-imx = " \
     file://0005-libcamera-make-imx258-fallback-defaults-explicit.patch \
     file://0006-libcamera-add-ar0830-linear-raw10-baseline.patch \
     file://0007-libcamera-make-ar0830-uncalibrated-fallbacks-explicit.patch \
+    file://0008-libcamera-add-ov5647-rkisp1-baseline.patch \
 "
