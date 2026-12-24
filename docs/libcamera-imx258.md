@@ -3,9 +3,11 @@
 IMX258 uses the EB-EVCAMIQL adapter, the in-tree IMX258 driver, mainline
 CSIS receiver, rkisp1 ISP and DW100 converter. Separate overlays select CSI1
 (I2C5, CSIS0, ISP0) and CSI2 (I2C6, CSIS1, ISP1). The user verified capture
-separately on both connectors. A short simultaneous dual-IMX258 compositor
-run also completed successfully; sustained capture and image quality still
-require validation. Both ISPs share the DW100 converter.
+separately on both connectors. Simultaneous capture with contrast autofocus
+has also been tested for 450 frames per camera at approximately 30 fps, and
+the side-by-side compositor preview runs with autofocus on both cameras.
+Long-duration capture and image quality still require validation. Both ISPs
+share the DW100 converter.
 
 ## Build and boot
 
@@ -109,19 +111,108 @@ ownership of that feed. No separate actuator shutdown GPIO is assumed.
 `CONFIG_VIDEO_DW9714=m` explicitly enables the driver in the common kernel
 fragment; the BSP packages it with the other kernel modules.
 
-This adds the lens association and the V4L2 `focus_absolute` control. The
-libcamera 0.6.0 rkisp1 pipeline/IPA does not implement autofocus or expose
-`LensPosition`, so this device-tree change alone does not enable automatic
-focusing. For manual testing, identify the DW9714 subdevice with `media-ctl -p`
-and replace `N` below with its subdevice number:
+The BSP libcamera patch adds contrast autofocus to the rkisp1 pipeline/IPA.
+It uses the ISP's autofocus statistics from the central third of the sensor
+image, scans the actuator range, then refines the sharpest region. It waits
+for exposure at startup and for the lens to settle after each move. This is
+contrast autofocus; the module's PDAF pixels are not used.
+
+Manual mode remains the default. For continuous autofocus on CSI1:
 
 ```sh
-v4l2-ctl -d /dev/v4l-subdevN --list-ctrls
-v4l2-ctl -d /dev/v4l-subdevN --set-ctrl=focus_absolute=512
+export XDG_RUNTIME_DIR=/run/user/0
+export WAYLAND_DISPLAY=wayland-0
+gst-launch-1.0 -e libcamerasrc \
+  camera-name=/base/soc@0/bus@30800000/i2c@30ad0000/imx258_csi1@10 \
+  af-mode=continuous \
+  ! video/x-raw,width=1920,height=1080,format=NV12 \
+  ! queue leaky=downstream max-size-buffers=3 max-size-bytes=0 max-size-time=0 \
+  ! waylandsink sync=false
 ```
 
-The actuator exposes positions from 0 to 1023. Lens movement and focus
-calibration still require hardware testing.
+For CSI2, use camera name
+`/base/soc@0/bus@30800000/i2c@30ae0000/imx258_csi2@10`.
+Each camera has an independent autofocus state. Set `af-mode=continuous` on
+both `libcamerasrc` elements in a dual-camera pipeline.
+
+The [preview helper](scripts/imx258-autofocus-preview.sh) accepts `1`, `2`,
+or `both`. The dual preview uses 960x540 inputs and a 1920x1080 side-by-side
+canvas, preserving each camera's aspect ratio.
+
+The first scan takes several seconds and can visibly blur the preview while
+it searches. Continuous mode monitors contrast after the scan and refocuses
+when it changes persistently. A dark or featureless scene may not provide
+enough contrast for a focus lock. Autofocus requires a processed ISP stream;
+it is disabled for RAW-only capture.
+
+The current DUT's RAW graph needs `cam -o rot180` (native mounting
+orientation). A RAW `-o rot0` request fails with `Broken pipe` in both the
+pre-autofocus and updated packages; this is a separate RAW orientation issue.
+Processed previews use the existing working orientation path.
+
+The request API also supports `AfModeAuto` with `AfTriggerStart` and
+`AfTriggerCancel`. Metadata reports `AfStateIdle`, `AfStateScanning`,
+`AfStateFocused` or `AfStateFailed`. For a single triggered scan using `cam`,
+create this capture script:
+
+```yaml
+frames:
+  - 0:
+      AfMode: 1
+  - 30:
+      AfTrigger: 0
+```
+
+Run `cam -c CAMERA_ID -s width=1920,height=1080,pixelformat=NV12
+--script=focus.yaml --metadata --capture=600`, replacing `CAMERA_ID` with the
+full camera name. `LIBCAMERA_LOG_LEVELS=RkISP1Af:DEBUG` enables lens-position
+and sharpness logs. The tuning profile exposes `coarse-step`, `fine-step`,
+`settle-frames` and `samples` parameters for further module-specific tuning.
+
+For manual testing, keep a preview running with `af-mode=manual`, identify
+the correct lens by its I2C bus, then set its V4L2 control:
+
+```sh
+for n in /sys/class/video4linux/v4l-subdev*/name; do
+    case "$(cat "$n")" in
+        "dw9714 4-000c") lens=/dev/$(basename "${n%/name}");;
+    esac
+done
+v4l2-ctl -d "$lens" --list-ctrls
+v4l2-ctl -d "$lens" --set-ctrl=focus_absolute=256
+```
+
+Use `dw9714 5-000c` for CSI2. Subdevice numbers can change between boots.
+Keeping the preview open also keeps the lens powered; otherwise closing the
+last lens subdevice handle can park it at position zero. Actuator codes span
+0 to 1023. No measured DAC-to-dioptre mapping is available, so this patch does
+not expose `LensPosition` with misleading distance units.
+
+A registered `dw9714` subdevice alone does not confirm that the actuator
+responds: this driver has no chip-ID check during probe.
+
+### EB-EVCAMIQL autofocus power
+
+The IMX258 PDAF module drawing specifies 2.8 V on connector pin 4 (`AF_VDD`).
+On the EB-EVCAMIQL revision 1.0 schematic, that pin is shared with `XMASTER`
+and has a hardware supply selector independent of the sensor supplies:
+
+| Connector | Selector | Position 1 | Position 2 |
+| --- | --- | --- | --- |
+| CAM1 / CSI1 | SW1 | ON: AF_VDD, 2.8 V | OFF: disconnect DOVDD |
+| CAM2 / CSI2 | SW5 | ON: AF_VDD, 2.8 V | OFF: disconnect DOVDD |
+
+Power the board off before changing these switches. Do not enable both
+positions together: they connect different supply rails to the same pin.
+The device tree cannot change this selection. These settings apply to the
+IMX258 autofocus module, not to cameras that use this pin as `XMASTER`.
+
+If focus writes fail with `Input/output error` or the kernel reports
+`dw9714_vcm_resume I2C failure: -5`, first verify the selector settings,
+2.8 V at the module's AF_VDD pin, and the actual actuator model/address.
+A working sensor at `0x10` does not prove that the lens at `0x0c` is powered.
+Verify manual focus movement before testing an autofocus algorithm; do not
+change actuator compatibles merely to suppress these errors.
 
 ## Startup diagnostics
 

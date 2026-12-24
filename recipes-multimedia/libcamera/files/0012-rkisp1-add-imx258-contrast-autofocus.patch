@@ -1,0 +1,537 @@
+From: Valentin Raevsky <valentin@compulab.co.il>
+Subject: [PATCH] rkisp1: add contrast autofocus for IMX258 lens actuators
+
+Pass lens capabilities to the IPA and apply focus commands through CameraLens.
+Measure contrast in a central ISP autofocus window, scan the actuator range,
+and refine the peak after allowing exposure and lens movement to settle.
+Support manual, triggered and continuous modes, report AfState, and propagate
+actuator errors instead of reporting a successful focus lock.
+
+Enable the algorithm only in the IMX258 tuning profile. Manual mode remains
+the default. Keep actuator DAC codes internal: a measured dioptre mapping is
+not available, so do not expose misleading LensPosition values.
+
+Upstream-Status: Inappropriate [BSP autofocus integration pending calibration]
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+---
+diff --git a/include/libcamera/ipa/rkisp1.mojom b/include/libcamera/ipa/rkisp1.mojom
+index 068e898..5d50aa9 100644
+--- a/include/libcamera/ipa/rkisp1.mojom
++++ b/include/libcamera/ipa/rkisp1.mojom
+@@ -18,7 +18,8 @@ interface IPARkISP1Interface {
+ 	init(libcamera.IPASettings settings,
+ 	     uint32 hwRevision, uint32 supportedBlocks,
+ 	     libcamera.IPACameraSensorInfo sensorInfo,
+-	     libcamera.ControlInfoMap sensorControls)
++	     libcamera.ControlInfoMap sensorControls,
++	     int32 minLensPosition, int32 maxLensPosition)
+ 		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
+ 	start() => (int32 ret);
+ 	stop();
+@@ -30,6 +31,8 @@ interface IPARkISP1Interface {
+ 	mapBuffers(array<libcamera.IPABuffer> buffers);
+ 	unmapBuffers(array<uint32> ids);
+ 
++	[async] lensPositionResult(int32 status);
++
+ 	[async] queueRequest(uint32 frame, libcamera.ControlList reqControls);
+ 	[async] computeParams(uint32 frame, uint32 bufferId);
+ 	[async] processStats(uint32 frame, uint32 bufferId,
+@@ -39,5 +42,6 @@ interface IPARkISP1Interface {
+ interface IPARkISP1EventInterface {
+ 	paramsComputed(uint32 frame, uint32 bytesused);
+ 	setSensorControls(uint32 frame, libcamera.ControlList sensorControls);
++	setLensPosition(int32 position);
+ 	metadataReady(uint32 frame, libcamera.ControlList metadata);
+ };
+diff --git a/src/ipa/rkisp1/algorithms/af.cpp b/src/ipa/rkisp1/algorithms/af.cpp
+new file mode 100644
+index 0000000..7ffca3c
+--- /dev/null
++++ b/src/ipa/rkisp1/algorithms/af.cpp
+@@ -0,0 +1,295 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Copyright (C) 2026, CompuLab Ltd.
++ *
++ * RkISP1 contrast autofocus, using a central hardware measurement window.
++ */
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++
++#include <libcamera/base/log.h>
++
++#include <libcamera/control_ids.h>
++
++#include "algorithm.h"
++
++namespace libcamera {
++
++namespace ipa::rkisp1::algorithms {
++
++LOG_DEFINE_CATEGORY(RkISP1Af)
++
++class Af : public Algorithm
++{
++public:
++	int init(IPAContext &context, const YamlObject &tuningData) override;
++	int configure(IPAContext &context, const IPACameraSensorInfo &info) override;
++	void queueRequest(IPAContext &context, uint32_t frame,
++			  IPAFrameContext &frameContext, const ControlList &controls) override;
++	void prepare(IPAContext &context, uint32_t frame,
++		     IPAFrameContext &frameContext, RkISP1Params *params) override;
++	void process(IPAContext &context, uint32_t frame,
++		     IPAFrameContext &frameContext, const rkisp1_stat_buffer *stats,
++		     ControlList &metadata) override;
++
++private:
++	enum class Phase { Idle, Coarse, Fine, Settling };
++	void move(IPAContext &context, uint32_t frame, int position);
++	void startScan(IPAContext &context, uint32_t frame);
++	void sample(IPAContext &context, uint32_t frame, double sharpness);
++
++	bool enabled_ = false;
++	bool pending_ = false;
++	bool configureWindow_ = false;
++	bool focused_ = false;
++	int min_ = 0;
++	int max_ = 0;
++	int coarseStep_ = 64;
++	int fineStep_ = 8;
++	int step_ = 0;
++	int end_ = 0;
++	int position_ = -1;
++	int bestPosition_ = 0;
++	unsigned int settleFrames_ = 6;
++	unsigned int samples_ = 2;
++	unsigned int count_ = 0;
++	unsigned int changed_ = 0;
++	unsigned int missing_ = 0;
++	uint32_t readyFrame_ = 0;
++	double sum_ = 0;
++	double best_ = 0;
++	double worst_ = 0;
++	double reference_ = 0;
++	Phase phase_ = Phase::Idle;
++	controls::AfModeEnum mode_ = controls::AfModeManual;
++	controls::AfStateEnum state_ = controls::AfStateIdle;
++	rkisp1_cif_isp_window window_{};
++	unsigned int afShift_ = 0;
++	unsigned int luminanceShift_ = 0;
++};
++
++int Af::init(IPAContext &context, const YamlObject &tuningData)
++{
++	min_ = context.minLensPosition;
++	max_ = context.maxLensPosition;
++	if (min_ >= max_)
++		return 0;
++
++	if (!(context.hw.supportedBlocks & (1U << RKISP1_EXT_PARAMS_BLOCK_TYPE_AFC_MEAS)))
++		return -ENOTSUP;
++
++	coarseStep_ = tuningData["coarse-step"].get<int>(64);
++	fineStep_ = tuningData["fine-step"].get<int>(8);
++	settleFrames_ = tuningData["settle-frames"].get<unsigned int>(6);
++	samples_ = tuningData["samples"].get<unsigned int>(2);
++	if (min_ >= max_ || coarseStep_ <= 0 || fineStep_ <= 0 ||
++	    fineStep_ > coarseStep_ || settleFrames_ < 2 || settleFrames_ > 30 ||
++	    samples_ == 0 || samples_ > 16)
++		return -EINVAL;
++
++	enabled_ = true;
++	context.ctrlMap[&controls::AfMode] = ControlInfo(controls::AfModeValues);
++	context.ctrlMap[&controls::AfTrigger] = ControlInfo(controls::AfTriggerValues);
++	context.ctrlMap[&controls::AfState] = ControlInfo(controls::AfStateValues);
++	return 0;
++}
++
++int Af::configure(IPAContext &context, const IPACameraSensorInfo &info)
++{
++	mode_ = controls::AfModeManual;
++	state_ = controls::AfStateIdle;
++	phase_ = Phase::Idle;
++	pending_ = false;
++	position_ = -1;
++	changed_ = 0;
++	missing_ = 0;
++	context.activeState.af = {};
++	configureWindow_ = enabled_;
++
++	/* The sensor image, before the output resizer and any display scaling. */
++	window_.h_size = (info.outputSize.width / 3) & ~1U;
++	window_.v_size = (info.outputSize.height / 3) & ~1U;
++	window_.h_offs = (info.outputSize.width / 3) & ~1U;
++	window_.v_offs = (info.outputSize.height / 3) & ~1U;
++	unsigned int area = window_.h_size * window_.v_size;
++	if (enabled_ && !area)
++		return -EINVAL;
++
++	afShift_ = 0;
++	for (unsigned int size = area; size > 128 * 128; size = (size + 1) / 2)
++		++afShift_;
++	luminanceShift_ = 0;
++	for (unsigned int size = area; size > 0xffffff / 255; size = (size + 1) / 2)
++		++luminanceShift_;
++
++	return afShift_ <= 7 && luminanceShift_ <= 7 ? 0 : -EINVAL;
++}
++
++void Af::queueRequest([[maybe_unused]] IPAContext &context,
++		      [[maybe_unused]] uint32_t frame,
++		      [[maybe_unused]] IPAFrameContext &frameContext,
++		      const ControlList &controls)
++{
++	if (!enabled_)
++		return;
++
++	if (auto mode = controls.get(controls::AfMode); mode && *mode != mode_) {
++		mode_ = static_cast<controls::AfModeEnum>(*mode);
++		phase_ = Phase::Idle;
++		state_ = controls::AfStateIdle;
++		pending_ = mode_ == controls::AfModeContinuous;
++		changed_ = 0;
++		if (pending_)
++			state_ = controls::AfStateScanning;
++	}
++
++	if (mode_ == controls::AfModeAuto) {
++		if (auto trigger = controls.get(controls::AfTrigger)) {
++			pending_ = *trigger == controls::AfTriggerStart;
++			if (pending_)
++				state_ = controls::AfStateScanning;
++			if (!pending_) {
++				phase_ = Phase::Idle;
++				state_ = controls::AfStateIdle;
++			}
++		}
++	}
++}
++
++void Af::prepare(IPAContext &context, [[maybe_unused]] uint32_t frame,
++		 [[maybe_unused]] IPAFrameContext &frameContext, RkISP1Params *params)
++{
++	if (!configureWindow_ || context.configuration.raw)
++		return;
++
++	auto afc = params->block<BlockType::Afc>();
++	afc.setEnabled(true);
++	afc->num_afm_win = 1;
++	afc->afm_win[0] = window_;
++	afc->thres = 4;
++	afc->var_shift = afShift_ | (luminanceShift_ << 16);
++	configureWindow_ = false;
++}
++
++void Af::move(IPAContext &context, uint32_t frame, int position)
++{
++	position_ = std::clamp(position, min_, max_);
++	context.activeState.af.lensPosition = position_;
++	readyFrame_ = frame + settleFrames_;
++	count_ = 0;
++	sum_ = 0;
++}
++
++void Af::startScan(IPAContext &context, uint32_t frame)
++{
++	pending_ = false;
++	context.activeState.af.failed = false;
++	phase_ = Phase::Coarse;
++	state_ = controls::AfStateScanning;
++	step_ = coarseStep_;
++	end_ = max_;
++	best_ = 0;
++	worst_ = std::numeric_limits<double>::max();
++	bestPosition_ = min_;
++	changed_ = 0;
++	missing_ = 0;
++	move(context, frame, min_);
++}
++
++void Af::sample(IPAContext &context, uint32_t frame, double sharpness)
++{
++	sum_ += sharpness;
++	if (++count_ < samples_)
++		return;
++
++	double average = sum_ / count_;
++	LOG(RkISP1Af, Debug) << "position " << position_ << " sharpness " << average;
++	worst_ = std::min(worst_, average);
++	if (average > best_) {
++		best_ = average;
++		bestPosition_ = position_;
++	}
++
++	if (position_ < end_) {
++		move(context, frame, std::min(position_ + step_, end_));
++		return;
++	}
++
++	if (phase_ == Phase::Coarse) {
++		phase_ = Phase::Fine;
++		step_ = fineStep_;
++		end_ = std::min(bestPosition_ + coarseStep_, max_);
++		/* Re-evaluate the peak under the current exposure conditions. */
++		best_ = 0;
++		move(context, frame, std::max(bestPosition_ - coarseStep_, min_));
++		return;
++	}
++
++	/* Do not report a focus lock for a dark or featureless measurement. */
++	focused_ = best_ > 0 && best_ > worst_ * 1.05;
++	phase_ = Phase::Settling;
++	move(context, frame, bestPosition_);
++	LOG(RkISP1Af, Debug) << "Scan complete: position " << bestPosition_
++			    << ", sharpness " << best_ << ", minimum " << worst_;
++}
++
++void Af::process(IPAContext &context, uint32_t frame,
++		 [[maybe_unused]] IPAFrameContext &frameContext,
++		 const rkisp1_stat_buffer *stats, ControlList &metadata)
++{
++	if (!enabled_ || !stats)
++		return;
++
++	/* Allow sensor controls and auto-exposure to settle at stream startup. */
++	if (pending_ && frame >= 30)
++		startScan(context, frame);
++
++	if (context.activeState.af.failed && phase_ != Phase::Idle) {
++		phase_ = Phase::Idle;
++		state_ = controls::AfStateFailed;
++		pending_ = false;
++	}
++
++	if (mode_ != controls::AfModeManual && !context.activeState.af.failed) {
++		if (!(stats->meas_type & RKISP1_CIF_ISP_STAT_AFM)) {
++			if (++missing_ == 30) {
++				LOG(RkISP1Af, Warning) << "No autofocus statistics received";
++				phase_ = Phase::Idle;
++				state_ = controls::AfStateFailed;
++			}
++		} else if (frame >= readyFrame_) {
++			missing_ = 0;
++			const auto &window = stats->params.af.window[0];
++			double area = window_.h_size * window_.v_size;
++			double luminance = std::ldexp(double(window.lum), luminanceShift_) / area;
++			double sharpness = luminance > 1.0
++				? std::ldexp(double(window.sum), afShift_) / (area * luminance * luminance)
++				: 0.0;
++
++			if (phase_ == Phase::Coarse || phase_ == Phase::Fine) {
++				sample(context, frame, sharpness);
++			} else if (phase_ == Phase::Settling) {
++				phase_ = Phase::Idle;
++				state_ = focused_ ? controls::AfStateFocused : controls::AfStateFailed;
++				reference_ = sharpness;
++				readyFrame_ = frame + 60;
++			} else if (mode_ == controls::AfModeContinuous) {
++				bool changed = reference_ == 0 ? sharpness > 0
++					: std::abs(sharpness - reference_) > reference_ * 0.25;
++				changed_ = changed ? changed_ + 1 : 0;
++				if (changed_ >= 15)
++					pending_ = true;
++			}
++		}
++	}
++
++	metadata.set(controls::AfMode, mode_);
++	metadata.set(controls::AfState, state_);
++}
++
++REGISTER_IPA_ALGORITHM(Af, "Af")
++
++} /* namespace ipa::rkisp1::algorithms */
++} /* namespace libcamera */
+diff --git a/src/ipa/rkisp1/algorithms/meson.build b/src/ipa/rkisp1/algorithms/meson.build
+index d329dbf..fc0b6cb 100644
+--- a/src/ipa/rkisp1/algorithms/meson.build
++++ b/src/ipa/rkisp1/algorithms/meson.build
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+ rkisp1_ipa_algorithms = files([
++    'af.cpp',
+     'agc.cpp',
+     'awb.cpp',
+     'blc.cpp',
+diff --git a/src/ipa/rkisp1/data/imx258.yaml b/src/ipa/rkisp1/data/imx258.yaml
+index 8b15578..444a78b 100644
+--- a/src/ipa/rkisp1/data/imx258.yaml
++++ b/src/ipa/rkisp1/data/imx258.yaml
+@@ -3,6 +3,13 @@
+ ---
+ version: 1
+ algorithms:
++  # Contrast autofocus uses raw actuator positions internally; no unmeasured
++  # conversion from DAC codes to dioptres is exposed as LensPosition.
++  - Af:
++      coarse-step: 64
++      fine-step: 8
++      settle-frames: 6
++      samples: 2
+   - Agc:
+       AeMeteringMode:
+         MeteringMatrix: [1, 1, 1, 1, 1,
+diff --git a/src/ipa/rkisp1/ipa_context.h b/src/ipa/rkisp1/ipa_context.h
+index 8ac8390..3759207 100644
+--- a/src/ipa/rkisp1/ipa_context.h
++++ b/src/ipa/rkisp1/ipa_context.h
+@@ -75,6 +75,11 @@ struct IPASessionConfiguration {
+ };
+ 
+ struct IPAActiveState {
++	struct {
++		int32_t lensPosition = -1;
++		bool failed = false;
++	} af;
++
+ 	struct {
+ 		struct {
+ 			uint32_t exposure;
+@@ -233,6 +238,8 @@ struct IPAContext {
+ 
+ 	FCQueue<IPAFrameContext> frameContexts;
+ 
++	int32_t minLensPosition = 0;
++	int32_t maxLensPosition = 0;
+ 	ControlInfoMap::Map ctrlMap;
+ 
+ 	DebugMetadata debugMetadata;
+diff --git a/src/ipa/rkisp1/rkisp1.cpp b/src/ipa/rkisp1/rkisp1.cpp
+index 61d3d1f..cac45a3 100644
+--- a/src/ipa/rkisp1/rkisp1.cpp
++++ b/src/ipa/rkisp1/rkisp1.cpp
+@@ -55,6 +55,7 @@ public:
+ 		 uint32_t supportedBlocks,
+ 		 const IPACameraSensorInfo &sensorInfo,
+ 		 const ControlInfoMap &sensorControls,
++		 int32_t minLensPosition, int32_t maxLensPosition,
+ 		 ControlInfoMap *ipaControls) override;
+ 	int start() override;
+ 	void stop() override;
+@@ -65,6 +66,7 @@ public:
+ 	void mapBuffers(const std::vector<IPABuffer> &buffers) override;
+ 	void unmapBuffers(const std::vector<unsigned int> &ids) override;
+ 
++	void lensPositionResult(int32_t status) override;
+ 	void queueRequest(const uint32_t frame, const ControlList &controls) override;
+ 	void computeParams(const uint32_t frame, const uint32_t bufferId) override;
+ 	void processStats(const uint32_t frame, const uint32_t bufferId,
+@@ -139,6 +141,7 @@ int IPARkISP1::init(const IPASettings &settings, unsigned int hwRevision,
+ 		    uint32_t supportedBlocks,
+ 		    const IPACameraSensorInfo &sensorInfo,
+ 		    const ControlInfoMap &sensorControls,
++		    int32_t minLensPosition, int32_t maxLensPosition,
+ 		    ControlInfoMap *ipaControls)
+ {
+ 	/* \todo Add support for other revisions */
+@@ -163,6 +166,8 @@ int IPARkISP1::init(const IPASettings &settings, unsigned int hwRevision,
+ 	LOG(IPARkISP1, Debug) << "Hardware revision is " << hwRevision;
+ 
+ 	context_.sensorInfo = sensorInfo;
++	context_.minLensPosition = minLensPosition;
++	context_.maxLensPosition = maxLensPosition;
+ 
+ 	context_.camHelper = CameraSensorHelperFactoryBase::create(settings.sensorModel);
+ 	if (!context_.camHelper) {
+@@ -326,6 +331,11 @@ void IPARkISP1::unmapBuffers(const std::vector<unsigned int> &ids)
+ 	}
+ }
+ 
++void IPARkISP1::lensPositionResult(int32_t status)
++{
++	context_.activeState.af.failed = status < 0;
++}
++
+ void IPARkISP1::queueRequest(const uint32_t frame, const ControlList &controls)
+ {
+ 	IPAFrameContext &frameContext = context_.frameContexts.alloc(frame);
+@@ -380,6 +390,11 @@ void IPARkISP1::processStats(const uint32_t frame, const uint32_t bufferId,
+ 		algo->process(context_, frame, frameContext, stats, metadata);
+ 	}
+ 
++	if (context_.activeState.af.lensPosition >= 0) {
++		setLensPosition.emit(context_.activeState.af.lensPosition);
++		context_.activeState.af.lensPosition = -1;
++	}
++
+ 	setControls(frame);
+ 
+ 	context_.debugMetadata.moveEntries(metadata);
+diff --git a/src/libcamera/pipeline/rkisp1/rkisp1.cpp b/src/libcamera/pipeline/rkisp1/rkisp1.cpp
+index 5fd1102..24ae452 100644
+--- a/src/libcamera/pipeline/rkisp1/rkisp1.cpp
++++ b/src/libcamera/pipeline/rkisp1/rkisp1.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include <linux/media-bus-format.h>
+ #include <linux/rkisp1-config.h>
++#include <linux/v4l2-controls.h>
+ 
+ #include <libcamera/base/file.h>
+ #include <libcamera/base/log.h>
+@@ -35,6 +36,7 @@
+ #include <libcamera/ipa/rkisp1_ipa_proxy.h>
+ 
+ #include "libcamera/internal/camera.h"
++#include "libcamera/internal/camera_lens.h"
+ #include "libcamera/internal/camera_sensor.h"
+ #include "libcamera/internal/camera_sensor_properties.h"
+ #include "libcamera/internal/converter/converter_dw100.h"
+@@ -133,6 +135,7 @@ private:
+ 	void setSensorControls(unsigned int frame,
+ 			       const ControlList &sensorControls);
+ 
++	void setLensPosition(int32_t position);
+ 	void metadataReady(unsigned int frame, const ControlList &metadata);
+ 	int loadTuningFile(const std::string &file);
+ };
+@@ -396,6 +399,7 @@ int RkISP1CameraData::loadIPA(unsigned int hwRevision, uint32_t supportedBlocks)
+ 	ipa_->setSensorControls.connect(this, &RkISP1CameraData::setSensorControls);
+ 	ipa_->paramsComputed.connect(this, &RkISP1CameraData::paramsComputed);
+ 	ipa_->metadataReady.connect(this, &RkISP1CameraData::metadataReady);
++	ipa_->setLensPosition.connect(this, &RkISP1CameraData::setLensPosition);
+ 
+ 	/* The IPA tuning file is made from the sensor name. */
+ 	std::string ipaTuningFile =
+@@ -408,8 +412,20 @@ int RkISP1CameraData::loadIPA(unsigned int hwRevision, uint32_t supportedBlocks)
+ 		return ret;
+ 	}
+ 
++	int32_t minLensPosition = 0;
++	int32_t maxLensPosition = 0;
++	if (CameraLens *lens = sensor_->focusLens()) {
++		const auto &controls = lens->controls();
++		auto focus = controls.find(V4L2_CID_FOCUS_ABSOLUTE);
++		if (focus != controls.end()) {
++			minLensPosition = focus->second.min().get<int32_t>();
++			maxLensPosition = focus->second.max().get<int32_t>();
++		}
++	}
++
+ 	ret = ipa_->init({ ipaTuningFile, sensor_->model() }, hwRevision,
+ 			 supportedBlocks, sensorInfo, sensor_->controls(),
++			 minLensPosition, maxLensPosition,
+ 			 &ipaControls_);
+ 	if (ret < 0) {
+ 		LOG(RkISP1, Error) << "IPA initialization failure";
+@@ -501,6 +517,16 @@ void RkISP1CameraData::setSensorControls([[maybe_unused]] unsigned int frame,
+ 	delayedCtrls_->push(sensorControls);
+ }
+ 
++void RkISP1CameraData::setLensPosition(int32_t position)
++{
++	CameraLens *lens = sensor_->focusLens();
++	int ret = lens ? lens->setFocusPosition(position) : -ENODEV;
++	if (ret)
++		LOG(RkISP1, Error) << "Failed to move focus lens to " << position;
++
++	ipa_->lensPositionResult(ret);
++}
++
+ void RkISP1CameraData::metadataReady(unsigned int frame, const ControlList &metadata)
+ {
+ 	RkISP1FrameInfo *info = frameInfo_.find(frame);
