@@ -1,0 +1,42 @@
+From: Valentin Raevsky <valentin@compulab.co.il>
+Subject: [PATCH] cam: retain the libcamera control ID map in capture scripts
+
+An autofocus trigger script creates nonempty ControlLists without an ID map.
+The isolated IPA serializer consequently labels them as V4L2 controls, and
+the worker aborts because those lists have no associated ControlInfoMap.
+Initialize script lists with the global libcamera controls map so scripted
+focus, exposure and other libcamera controls also work with isolated IPAs.
+
+Upstream-Status: Pending
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+---
+diff --git a/src/apps/cam/capture_script.cpp b/src/apps/cam/capture_script.cpp
+--- a/src/apps/cam/capture_script.cpp
++++ b/src/apps/cam/capture_script.cpp
+@@ -12,6 +12,8 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
++#include <libcamera/control_ids.h>
++
+ using namespace libcamera;
+ 
+ CaptureScript::CaptureScript(std::shared_ptr<Camera> camera,
+@@ -44,7 +46,7 @@
+ /* Retrieve the control list associated with a frame number. */
+ const ControlList &CaptureScript::frameControls(unsigned int frame)
+ {
+-	static ControlList controls{};
++	static ControlList controls{libcamera::controls::controls};
+ 	unsigned int idx = frame;
+ 
+ 	/* If we loop, repeat the controls every 'loop_' frames. */
+@@ -271,7 +273,7 @@
+ 	if (!event)
+ 		return -EINVAL;
+ 
+-	ControlList controls{};
++	ControlList controls{libcamera::controls::controls};
+ 
+ 	while (1) {
+ 		event = nextEvent();

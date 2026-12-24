@@ -18,4 +18,5 @@ SRC_URI:append:libcamera-imx = " \
     file://0010-libcamera-add-imx662-rkisp1-baseline.patch \
     file://0011-rkisp1-enable-imx678-gamma-and-neutral-ccm.patch \
     file://0012-rkisp1-add-imx258-contrast-autofocus.patch \
+    file://0013-cam-preserve-script-control-id-map.patch \
 "
