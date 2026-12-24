@@ -1,4 +1,5 @@
 # Use in-tree config fragments
+KERNEL_FEATURES:append:pn-linux-compulab = "${@' fitimage-imx8mp.config' if d.getVar('COMPULAB_FITIMAGE') == '1' else ''}"
 KERNEL_FEATURES:append = " linux-headers.config "
 KERNEL_FEATURES:append = " linux-firmware-sdma.config "
 KERNEL_FEATURES:append = "${@bb.utils.contains('DISTRO_FEATURES', 'libcamera-imx', ' libcamera-imx.config ', '', d)}"
