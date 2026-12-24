@@ -73,8 +73,9 @@ Install a matching kernel, modules, base DTB and overlays before testing.
 
 Both IMX678 CSI overlays default to `rotation = <180>`. Libcamera uses this
 mounting correction to rotate its default image by 180 degrees through the
-sensor's horizontal and vertical flips. The matching kernel driver reports
-the flipped Bayer order so that the ISP still demosaics the image correctly.
+sensor's horizontal and vertical flips. The IMX678 preserves RGGB ordering
+through these flips, so the matching kernel driver keeps reporting RGGB12.
+Changing it to BGGR12 would exchange red and blue in the ISP.
 Monochrome output stays Y12. Orientation changes require a stopped stream.
 
 To disable the default correction for a port, change `rotation = <180>` to
@@ -98,21 +99,105 @@ Direct V4L2 applications must apply the flips themselves; the device-tree
 rotation control describes the required correction and does not rotate raw
 capture automatically. No libcamera recipe or tuning change is required.
 DUT validation confirms 180-degree rotation on both IMX678 ports through
-before/after JPEG captures. Both flip controls are 1 and the raw format is
-BGGR12 during default capture. The `rot180` application override sets both
+before/after JPEG captures. The `rot180` application override sets both
 flips to 0, and subsequent default capture restores the rotation.
-Simultaneous 1080p capture retains approximately 30 fps on CSI1 and 25 fps
-on CSI2. Colour and timing tuning remain uncalibrated. The IMX662 driver
-and overlays are unchanged.
+Simultaneous 1080p capture reached approximately 30 fps on CSI1 and 25 fps
+on CSI2. The Bayer-order correction was subsequently checked on CSI2 in
+the mixed-sensor setup: both flips are 1, the format remains RGGB12, and
+before/after captures show the red/blue correction. Rotated RAW capture
+also succeeds. Colour and timing tuning remain uncalibrated. The IMX662
+driver and overlays are unchanged.
 
 ## Libcamera profile
 
 The libcamera bbappend installs `imx678.yaml` for rkisp1 and adds the sensor's
 0.3 dB analogue gain helper, 2 um pixel size and test-pattern mapping.
-The baseline uses matrix metering and grey-world AWB. Black-level and sensor
+The baseline uses matrix metering, grey-world AWB, gamma 2.2 and an explicit
+identity colour matrix with zero offsets. The identity matrix enables the
+CCM stage but is not a measured colour correction. Black-level and sensor
 delay fallbacks remain explicitly uncalibrated and are reported at Info
 level. This profile enables bring-up; it is not measured colour, lens,
 black-level or timing calibration for the IQL module.
+
+## Calibration preparation
+
+The `libcamera-imx` feature enables the recipe's `dng` option so the `cam`
+application can write RAW DNG files. Tuning-file changes do not require a
+kernel rebuild. The IMX678 profile is separate from the IMX662 profile;
+mixed IMX662/CSI1 and IMX678/CSI2 operation was checked after the update.
+
+Use [the capture helper](scripts/imx678-calibration-capture.sh) on the DUT.
+Its defaults select IMX678 on CSI2, 1920x1080, 10 ms exposure and unity gain.
+It retains all eight captured frames and selects three late frames after
+initial control settling. The metadata log records the actual applied
+exposure and gain, which may be constrained by the sensor.
+
+```sh
+# Check RAW/DNG capture without treating the result as calibration data.
+/root/imx678-tuning/capture-calibration.sh smoke
+
+# Cover the IMX678 lens completely before collecting dark frames.
+/root/imx678-tuning/capture-calibration.sh dark
+
+# Set KELVIN and LUX to the measured illumination of a real ColorChecker.
+/root/imx678-tuning/capture-calibration.sh chart "$KELVIN" "$LUX"
+```
+
+Optional trailing arguments set exposure in microseconds and analogue gain.
+`CAMERA_NAME` selects another IMX678 camera. The helper defaults to the
+same orientation request as processed previews (`--orientation=rot0`),
+which applies the default 180-degree mounting correction. Set
+`CAPTURE_ORIENTATION=rot180` to capture the native unrotated orientation.
+The corrected sensor driver preserves RGGB12 in either case; the earlier
+incorrect BGGR report caused both exchanged colours and a RAW-format
+mismatch. Use the updated module before calibration captures.
+
+The DNG BlackLevel tags still contain the unmeasured fallback: 4096 on the
+IPA's 16-bit scale, equivalent to 256 for RAW12. Those tags are not evidence
+of the sensor's actual black level. Copy selected covered-lens DNGs to the
+development PC and use [the dark-frame analyser](scripts/imx678-analyse-dark.py)
+with Python, NumPy and rawpy:
+
+```sh
+python3 imx678-analyse-dark.py images/dark --output dark-report.json
+```
+
+The report measures R/Gr/Gb/B sensor samples directly and gives medians on
+the 16-bit scale, noise and clipping statistics. Do not derive a black level
+from ordinary dark objects in a scene. Measure at the gains/exposures that
+will be used and check that the results are stable before changing BLC.
+
+For measured colour correction, collect unclipped, low-gain ColorChecker
+DNGs under known illumination spanning the intended warm/daylight range.
+Libcamera's `utils/tuning/rkisp1.py` and its `requirements.txt` provide the
+host tool. Start from `utils/tuning/config-example.yaml`, supply the
+measured `general.blacklevel` on the 16-bit scale and label input files
+with actual colour temperature and lux values. Then run:
+
+```sh
+python3 utils/tuning/rkisp1.py -i images/chart \
+    -c calibration.yaml -o imx678-measured.yaml
+```
+
+Review and validate the generated profile before installation. RAW
+captures support black-level and CCM work; lens-shading calibration needs
+additional flat fields and correct rotation/crop handling. Test one camera
+at a time with an explicit tuning-file override:
+
+```sh
+LIBCAMERA_RKISP1_TUNING_FILE=/root/imx678-measured.yaml \
+    /root/imx678-preview-csi2.sh
+```
+
+The environment override applies to every rkisp1 camera opened by that
+process. Do not use an IMX678 override for a mixed-sensor dual preview.
+Installing the per-sensor `imx678.yaml` leaves `imx662.yaml` unchanged.
+
+Validation covered a fixed-exposure/gain gamma comparison, gamma/CCM
+capture metadata, rotated RAW DNG capture and host decoding, the capture
+helper, and mixed processed capture at approximately 30 fps on IMX662/CSI1
+and 25 fps on IMX678/CSI2. Dark-frame measurements and reference-chart
+colour calibration remain pending physical reference captures.
 
 After confirming hardware power and boot configuration:
 

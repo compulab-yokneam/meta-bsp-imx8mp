@@ -1,0 +1,27 @@
+From: Valentin Raevsky <valentin@compulab.co.il>
+Subject: [PATCH] rkisp1: enable gamma and neutral CCM for IMX678 bring-up
+
+Encode the linear sensor output for display with gamma 2.2. Enable the
+colour matrix stage with an explicit identity matrix and zero offsets,
+so manual correction can be evaluated without inventing calibration.
+Keep the unmeasured black-level fallback and grey-world AWB unchanged.
+
+Upstream-Status: Inappropriate [uncalibrated BSP bring-up profile]
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+---
+diff --git a/src/ipa/rkisp1/data/imx678.yaml b/src/ipa/rkisp1/data/imx678.yaml
+index c1656f9..37a2696 100644
+--- a/src/ipa/rkisp1/data/imx678.yaml
++++ b/src/ipa/rkisp1/data/imx678.yaml
+@@ -38,3 +38,11 @@ algorithms:
+   - BlackLevelCorrection:
+       # Accept the existing fallback until this module is measured.
+       allow-uncalibrated: true
++  - Ccm:
++      # Neutral matrix enables the stage; this is not measured colour tuning.
++      ccms:
++        - ct: 0
++          ccm: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
++          offsets: [0, 0, 0]
++  - GammaOutCorrection:
++      gamma: 2.2
