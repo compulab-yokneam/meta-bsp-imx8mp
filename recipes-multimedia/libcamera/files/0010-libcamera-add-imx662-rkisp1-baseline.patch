@@ -1,0 +1,124 @@
+From: Valentin Raevsky <valentin@compulab.co.il>
+Subject: [PATCH] libcamera: add IMX662 rkisp1 bring-up profile
+
+Register the IMX662 low-conversion-gain 0.3 dB gain law and 2.9 um
+pixel pitch. Add a grey-world AWB and matrix-metering baseline with an
+explicit uncalibrated black-level fallback. Sensor delays are unmeasured;
+retain the existing defaults and report that limitation at Info level.
+
+Upstream-Status: Inappropriate [BSP integration and uncalibrated profile]
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+---
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 32889cc..42bcdf3 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -656,6 +656,17 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("imx477", CameraSensorHelperImx477)
+ 
++class CameraSensorHelperImx662 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx662()
++	{
++		/* Linear low-conversion-gain mode: 0.3 dB per step. */
++		gain_ = AnalogueGainExp{ 1.0, expGainDb(0.3) };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx662", CameraSensorHelperImx662)
++
+ class CameraSensorHelperImx678 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/ipa/rkisp1/data/imx662.yaml b/src/ipa/rkisp1/data/imx662.yaml
+new file mode 100644
+index 0000000..53aef69
+--- /dev/null
++++ b/src/ipa/rkisp1/data/imx662.yaml
+@@ -0,0 +1,40 @@
++# SPDX-License-Identifier: CC0-1.0
++# IMX662 linear RAW12 baseline, without measured colour/lens/black levels.
++# The IPA uses its existing black-level fallback until the module is tuned.
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - Agc:
++      AeMeteringMode:
++        MeteringMatrix:
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++          - 1
++  - Awb:
++      algorithm: grey
++  - BlackLevelCorrection:
++      # Accept the existing fallback until this module is measured.
++      allow-uncalibrated: true
+diff --git a/src/ipa/rkisp1/data/meson.build b/src/ipa/rkisp1/data/meson.build
+index ea20f58..66e271c 100644
+--- a/src/ipa/rkisp1/data/meson.build
++++ b/src/ipa/rkisp1/data/meson.build
+@@ -5,6 +5,7 @@ conf_files = files([
+     'imx219.yaml',
+     'imx258.yaml',
+     'imx477.yaml',
++    'imx662.yaml',
+     'imx678.yaml',
+     'ov2685.yaml',
+     'ov4689.yaml',
+diff --git a/src/libcamera/sensor/camera_sensor_legacy.cpp b/src/libcamera/sensor/camera_sensor_legacy.cpp
+index 07bb80c..aa4fb42 100644
+--- a/src/libcamera/sensor/camera_sensor_legacy.cpp
++++ b/src/libcamera/sensor/camera_sensor_legacy.cpp
+@@ -505,6 +505,11 @@ const CameraSensorProperties::SensorDelays &CameraSensorLegacy::sensorDelays()
+ 				<< "IMX258 sensor delays are not characterized; "
+ 				   "using unverified defaults (exposure/gain/"
+ 				   "vblank/hblank: 2/1/2/2 frames)";
++		} else if (model_ == "imx662") {
++			LOG(CameraSensor, Info)
++				<< "IMX662 sensor delays are not characterized; "
++				   "using unverified defaults (exposure/gain/"
++				   "vblank/hblank: 2/1/2/2 frames)";
+ 		} else if (model_ == "imx678") {
+ 			LOG(CameraSensor, Info)
+ 				<< "IMX678 sensor delays are not characterized; "
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 22aea56..d22e111 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -321,6 +321,12 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 				.hblankDelay = 3
+ 			},
+ 		} },
++		{ "imx662", {
++			.unitCellSize = { 2900, 2900 },
++			.testPatternModes = { },
++			/* Uncharacterized: use the existing timing defaults. */
++			.sensorDelays = { },
++		} },
+ 		{ "imx678", {
+ 			.unitCellSize = { 2000, 2000 },
+ 			.testPatternModes = {

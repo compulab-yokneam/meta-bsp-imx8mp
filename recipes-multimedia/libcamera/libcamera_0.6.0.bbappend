@@ -15,4 +15,5 @@ SRC_URI:append:libcamera-imx = " \
     file://0007-libcamera-make-ar0830-uncalibrated-fallbacks-explicit.patch \
     file://0008-libcamera-add-ov5647-rkisp1-baseline.patch \
     file://0009-libcamera-add-imx678-rkisp1-baseline.patch \
+    file://0010-libcamera-add-imx662-rkisp1-baseline.patch \
 "
