@@ -3,9 +3,9 @@
 This opt-in configuration uses the upstream IMX219 sensor driver, mainline
 CSIS receiver, rkisp1 ISP and DW100 scaler on MCM-iMX8Pv2 with EB-EVCAMRPI.
 It follows the working CSI1 IMX477 libcamera route and also provides a CSI2
-overlay routed through ISP1. Capture has been exercised on both interfaces;
-longer CSI2 runs still show severe frame drops and an rkisp1 IRQ-delay warning.
-Concurrent streaming with IMX219 remains unvalidated.
+overlay routed through ISP1. Capture has been exercised on both interfaces.
+The first-start frame-timing fix below addresses the CSI2 frame drops seen
+with libcamera 0.6.0. Concurrent streaming with IMX219 remains unvalidated.
 
 ## Build
 
@@ -109,9 +109,9 @@ package and gives the in-tree driver its own module name.
 
 CSI1 IMX219 probe, capture and Wayland preview were subsequently verified on
 the DUT after correcting the control-write error accumulator described below.
-CSI2 capture was subsequently exercised with the coexistence build; longer
-runs still show frame drops and the rkisp1 IRQ-delay warning. Concurrent
-IMX219 streaming remains unvalidated.
+CSI2 capture was subsequently exercised with the coexistence build; earlier
+runs showed frame drops and the rkisp1 IRQ-delay warning. See the first-start
+frame-timing fix below. Concurrent IMX219 streaming remains unvalidated.
 
 ### Hardware follow-up: control-write error accumulator
 
@@ -126,13 +126,36 @@ The corrected IMX219 module was built against the running
 now produces valid images and the user confirmed the Wayland preview works.
 A 30-frame capture with per-request `FrameDurationLimits: [66666, 66666]`
 completed at approximately 15 fps. Unconstrained capture showed substantial
-frame loss; the 0.6.0 rkisp1 handler ignores startup frame-duration controls.
-Further frame-rate handling is separate from the no-picture driver fix.
+frame loss. Those timing observations predate the first-start correction
+below; the 0.6.0 rkisp1 handler also ignores startup frame-duration controls.
 
 That earlier staging directory included `hotfix/imx219.ko` because its base
 package predated the fix. Current kernel builds include the correction and
 package `imx219_libcamera.ko`; do not apply that obsolete ordinary-name hotfix
 to a coexistence installation.
+
+### Hardware follow-up: first-start frame timing
+
+With libcamera 0.6.0, a 1920x1080 NV12 capture requesting 30 fps could run at
+approximately 1.59 fps on its first invocation after reboot, while subsequent
+invocations reached 30 fps. The rkisp1 IPA retained the sensor information
+from camera discovery when configuring a different sensor mode. AGC then
+used the initial full-resolution height with the newly configured line
+duration to calculate vertical blanking, producing incorrect frame timing.
+
+`0014-rkisp1-refresh-sensor-info-on-configure.patch` refreshes that shared
+sensor information on every configuration. Rebuild and install `libcamera`
+and `libcamera-gst`; this correction requires no sensor-driver or overlay
+change. To verify first-start behavior, reboot and make the IMX219 capture
+the first camera stream after boot, using explicit 1920x1080 NV12 and 30 fps
+caps. A short second invocation alone does not exercise the original failure.
+
+DUT validation with IMX477 on CSI1 and IMX219 on CSI2: the first CSI2 stream
+after each of two reboots completed 180 frames at approximately 30.08 fps,
+without the rkisp1 IRQ-delay warning. An individual CSI1 1080p capture also
+completed normally. A subsequent 900-frame CSI2 capture sustained
+approximately 30 fps without the warning. These tests used the original
+kernel modules; the fix is entirely in libcamera.
 
 ## In-tree kernel configuration
 

@@ -1,0 +1,30 @@
+From: Valentin Raevsky <valentin@compulab.co.il>
+Subject: [PATCH] ipa: rkisp1: refresh sensor information when configuring
+
+The sensor information saved by init() describes the mode left active at
+camera discovery. configure() updates the line duration and sensor size in
+the session configuration, but leaves context_.sensorInfo unchanged.
+
+Agc::processFrameDuration() uses the height in context_.sensorInfo to
+calculate vertical blanking. Switching from the initial full-resolution
+IMX219 mode to 1080p therefore computes blanking with the wrong height.
+The first capture after boot runs with incorrect sensor timing, while a
+second process works because it discovers the previously configured mode.
+
+Refresh the shared sensor information from the negotiated configuration so
+AGC uses matching geometry and timing on every configuration.
+
+Upstream-Status: Pending
+Signed-off-by: Valentin Raevsky <valentin@compulab.co.il>
+---
+diff --git a/src/ipa/rkisp1/rkisp1.cpp b/src/ipa/rkisp1/rkisp1.cpp
+--- a/src/ipa/rkisp1/rkisp1.cpp
++++ b/src/ipa/rkisp1/rkisp1.cpp
+@@ -250,6 +250,7 @@ int IPARkISP1::configure(const IPAConfigInfo &ipaConfig,
+ 	context_.configuration.paramFormat = ipaConfig.paramFormat;
+ 
+ 	const IPACameraSensorInfo &info = ipaConfig.sensorInfo;
++	context_.sensorInfo = info;
+ 	const ControlInfo vBlank = sensorControls_.find(V4L2_CID_VBLANK)->second;
+ 	context_.configuration.sensor.defVBlank = vBlank.def().get<int32_t>();
+ 	context_.configuration.sensor.size = info.outputSize;
